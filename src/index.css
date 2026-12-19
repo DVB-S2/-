@@ -1,0 +1,249 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-slate-50: #f7f5fb;
+  --color-slate-100: #eeeaf6;
+  --color-slate-200: #ddd6eb;
+  --color-slate-300: #c5bad9;
+  --color-slate-400: #a699c2;
+  --color-slate-500: #7f7399;
+  --color-slate-600: #594f73;
+  --color-slate-700: #29213d;
+  --color-slate-800: #1b1629;
+  --color-slate-900: #0c0a14;
+  --color-slate-950: #050408;
+
+  --color-royal-black: #050408;
+  --color-royal-card: #0c0a14;
+  --color-royal-elevated: #141022;
+  --color-royal-purple: #7c3aed;
+  --color-royal-purple-deep: #5b21b6;
+  --color-royal-purple-soft: #a78bfa;
+  --color-royal-gold: #d4af37;
+  --color-royal-gold-bright: #f5d061;
+  --color-royal-gold-deep: #9a7214;
+}
+
+@layer base {
+  :root {
+    --font-display: 'Cairo', 'IBM Plex Sans Arabic', sans-serif;
+    --font-sans: 'IBM Plex Sans Arabic', 'Cairo', sans-serif;
+    --font-mono: 'IBM Plex Mono', monospace;
+    --theme-canvas: #f6f4fa;
+    --theme-surface: #ffffff;
+    --theme-charcoal: #0c0a14;
+    --theme-silver: #c5bad9;
+    --theme-purple: #6d28d9;
+    --theme-purple-soft: #c4b5fd;
+    --theme-gold: #d4af37;
+    --theme-gold-bright: #f5d061;
+  }
+
+  .dark {
+    --theme-canvas: #050408;
+    --theme-surface: #0c0a14;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    direction: rtl;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    font-optical-sizing: auto;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+    font-optical-sizing: auto;
+  }
+
+  svg {
+    shape-rendering: geometricPrecision;
+  }
+
+  ::selection {
+    background: rgba(124, 58, 237, 0.35);
+    color: #f5d061;
+  }
+}
+
+.print-only {
+  display: none;
+}
+
+@media (min-resolution: 2dppx), (min-width: 2560px) {
+  html {
+    font-synthesis-weight: none;
+  }
+  img {
+    image-rendering: high-quality;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  direction: ltr;
+  display: inline-block;
+}
+
+/* Custom 4K Royal Purple & Metallic Gold Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, rgba(124, 58, 237, 0.55), rgba(212, 175, 55, 0.55));
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(180deg, rgba(124, 58, 237, 0.85), rgba(245, 208, 97, 0.85));
+}
+
+/* Print Styles for Invoices, Vouchers & Statements */
+@media print {
+  @page {
+    size: A4;
+    margin: 6mm;
+  }
+
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0c0a14 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  body.is-printing-modal > *:not(.print-modal-root) {
+    display: none !important;
+  }
+
+  .print-modal-root {
+    position: static !important;
+    inset: auto !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-container {
+    background: #ffffff !important;
+    color: #0c0a14 !important;
+    box-shadow: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  .break-after-page {
+    break-after: page;
+    page-break-after: always;
+  }
+
+  /* Exact Iraqi National ID Card (ISO/IEC 7810 ID-1 / CR80: 85.60mm x 53.98mm) Print Layout */
+  .national-id-print-grid {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    justify-content: center !important;
+    align-items: flex-start !important;
+    gap: 12mm !important;
+    background: #ffffff !important;
+    padding: 6mm 0 !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    width: 100% !important;
+  }
+
+  .national-id-print-card-wrap {
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: center !important;
+    gap: 3mm !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .national-id-slot {
+    width: 85.6mm !important;
+    height: 53.98mm !important;
+    min-height: 53.98mm !important;
+    max-width: 85.6mm !important;
+    position: relative !important;
+    overflow: hidden !important;
+    border-radius: 3.18mm !important;
+    outline: 0.35mm dashed #64748b !important;
+    outline-offset: 2mm !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .national-id-card-face {
+    position: absolute !important;
+    top: 0 !important;
+    left: 0 !important;
+    width: 430px !important;
+    height: 271.16px !important;
+    min-height: 271.16px !important;
+    transform: scale(0.75239) !important;
+    transform-origin: top left !important;
+    border-radius: 16px !important;
+    box-shadow: none !important;
+  }
+}
+
+/* Mobile-safe proportional scaling so CR80 430x271.16 card never clips on <480px screens */
+@media screen and (max-width: 479px) {
+  .national-id-slot {
+    width: 318px !important;
+    height: 200.5px !important;
+    position: relative !important;
+    overflow: hidden !important;
+    border-radius: 12px !important;
+  }
+
+  .national-id-card-face {
+    position: absolute !important;
+    top: 0 !important;
+    left: 0 !important;
+    width: 430px !important;
+    height: 271.16px !important;
+    transform: scale(0.7395) !important;
+    transform-origin: top left !important;
+  }
+}

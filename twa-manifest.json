@@ -1,0 +1,41 @@
+{
+  "packageId": "iq.alfuraidawi.steel.ledger",
+  "host": "ais-pre-pkf36adhtj3oknn4szfskk-605358050444.europe-west2.run.app",
+  "name": "الفريداوي للحديد والصلب",
+  "launcherName": "الفريداوي",
+  "display": "standalone",
+  "themeColor": "#141519",
+  "navigationColor": "#141519",
+  "navigationColorDark": "#0D0E12",
+  "backgroundColor": "#F2F3F5",
+  "enableNotifications": true,
+  "startUrl": "/",
+  "iconUrl": "https://ais-pre-pkf36adhtj3oknn4szfskk-605358050444.europe-west2.run.app/pwa-512x512.png",
+  "maskableIconUrl": "https://ais-pre-pkf36adhtj3oknn4szfskk-605358050444.europe-west2.run.app/pwa-maskable-512x512.png",
+  "splashScreenFadeOutDuration": 300,
+  "signingKey": {
+    "alias": "alfuraidawi"
+  },
+  "appVersionName": "1.2.0",
+  "appVersionCode": 1,
+  "shortcuts": [
+    {
+      "name": "فاتورة مبيعات جديدة",
+      "shortName": "فاتورة جديدة",
+      "url": "https://ais-pre-pkf36adhtj3oknn4szfskk-605358050444.europe-west2.run.app/?action=new-invoice",
+      "chosenIconUrl": "https://ais-pre-pkf36adhtj3oknn4szfskk-605358050444.europe-west2.run.app/pwa-192x192.png"
+    }
+  ],
+  "generatorApp": "bubblewrap-cli",
+  "webManifestUrl": "https://ais-pre-pkf36adhtj3oknn4szfskk-605358050444.europe-west2.run.app/manifest.webmanifest",
+  "fallbackType": "customtabs",
+  "features": {
+    "locationDelegation": {
+      "enabled": false
+    }
+  },
+  "enableSiteSettingsShortcut": true,
+  "isChromeOSOnly": false,
+  "isMetaQuest": false,
+  "orientation": "default"
+}

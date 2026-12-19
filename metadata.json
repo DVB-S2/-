@@ -1,0 +1,8 @@
+{
+  "name": "Remix Iron Ledger",
+  "description": "Powerful sales and debt management app designed for precision, reliability, and robust financial tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

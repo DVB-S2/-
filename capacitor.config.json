@@ -1,0 +1,16 @@
+{
+  "appId": "iq.alfuraidawi.steel.ledger",
+  "appName": "الفريداوي للحديد والصلب",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "url": "https://ais-pre-pkf36adhtj3oknn4szfskk-605358050444.europe-west2.run.app",
+    "cleartext": false,
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "backgroundColor": "#141519"
+  }
+}

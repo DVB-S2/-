@@ -1,0 +1,63 @@
+name: Build Offline Android APK (Al-Furaidawi Steel Ledger)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies and build web bundle
+        run: |
+          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          npm run build
+
+      - name: Initialize Capacitor Offline Android Shell
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          cat <<'EOF' > capacitor.config.json
+          {
+            "appId": "iq.alfuraidawi.steel.ledger",
+            "appName": "الفريداوي للحديد والصلب",
+            "webDir": "dist",
+            "bundledWebRuntime": false,
+            "android": {
+              "allowMixedContent": false,
+              "captureInput": true,
+              "backgroundColor": "#050408"
+            }
+          }
+          EOF
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+
+      - name: Compile Android APK (Debug)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload Ready APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alfuraidawi-android-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

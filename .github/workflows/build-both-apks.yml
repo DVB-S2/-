@@ -1,0 +1,131 @@
+name: Build Both Separate APKs (Sales & Driver)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-sales-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Build Sales App ONLY bundle
+        run: |
+          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          npm run build
+          rm -f dist/driver.html dist/driver-sw.js dist/driver-icon.svg dist/driver-*.png dist/*.ico
+
+      - name: Create Capacitor Android Project (Sales App)
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          cat <<'EOF' > capacitor.config.json
+          {
+            "appId": "iq.alfuraidawi.steel.ledger",
+            "appName": "الفريداوي للحديد والصلب",
+            "webDir": "dist",
+            "bundledWebRuntime": false,
+            "android": {
+              "allowMixedContent": false,
+              "captureInput": true,
+              "backgroundColor": "#050408"
+            }
+          }
+          EOF
+          rm -rf android
+          npx cap add android
+          for d in android/app/src/main/res/mipmap-*; do
+            cp public/pwa-512x512.png "$d/ic_launcher.png" || true
+            cp public/pwa-512x512.png "$d/ic_launcher_round.png" || true
+            cp public/pwa-maskable-512x512.png "$d/ic_launcher_foreground.png" || true
+          done
+          npx cap sync android
+
+      - name: Compile Sales APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload Sales APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alfuraidawi-sales.apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+
+  build-driver-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Build Driver App ONLY bundle
+        run: |
+          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          npm run build
+          mv dist/driver.html dist/index.html
+          rm -f dist/sw.js dist/manifest.webmanifest dist/pwa-*.png dist/apple-touch-icon.png dist/icon.svg dist/*.ico
+          rm -rf dist/screenshots dist/widgets
+
+      - name: Create Capacitor Android Project (Driver App)
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          cat <<'EOF' > capacitor.config.json
+          {
+            "appId": "iq.alfuraidawi.driver",
+            "appName": "ناقل الفريداوي",
+            "webDir": "dist",
+            "bundledWebRuntime": false,
+            "android": {
+              "allowMixedContent": false,
+              "captureInput": true,
+              "backgroundColor": "#050408"
+            }
+          }
+          EOF
+          rm -rf android
+          npx cap add android
+          for d in android/app/src/main/res/mipmap-*; do
+            cp public/driver-512x512.png "$d/ic_launcher.png" || true
+            cp public/driver-512x512.png "$d/ic_launcher_round.png" || true
+            cp public/driver-maskable-512x512.png "$d/ic_launcher_foreground.png" || true
+          done
+          npx cap sync android
+
+      - name: Compile Driver APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload Driver APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alfuraidawi-driver.apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

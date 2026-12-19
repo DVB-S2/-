@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#140E24" />
+      <stop offset="50%" stop-color="#0C0A14" />
+      <stop offset="100%" stop-color="#050408" />
+    </linearGradient>
+    <linearGradient id="purple" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#A78BFA" />
+      <stop offset="100%" stop-color="#6D28D9" />
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F5D061" />
+      <stop offset="50%" stop-color="#D4AF37" />
+      <stop offset="100%" stop-color="#A87E1A" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="108" fill="url(#bg)" />
+  <rect x="26" y="26" width="460" height="460" rx="88" fill="none" stroke="url(#gold)" stroke-width="10" opacity="0.92" />
+  <rect x="44" y="44" width="424" height="424" rx="74" fill="none" stroke="url(#purple)" stroke-width="4" opacity="0.55" />
+  <!-- Steel I-Beam Geometric Monogram -->
+  <rect x="132" y="132" width="248" height="42" rx="12" fill="url(#gold)" />
+  <rect x="232" y="174" width="48" height="164" fill="url(#gold)" />
+  <rect x="132" y="338" width="248" height="42" rx="12" fill="url(#gold)" />
+  <!-- Royal Gold Accent Bars -->
+  <rect x="150" y="218" width="56" height="18" rx="9" fill="#F5D061" opacity="0.9" />
+  <rect x="150" y="256" width="56" height="18" rx="9" fill="#C4B5FD" opacity="0.7" />
+  <rect x="306" y="218" width="56" height="18" rx="9" fill="#F5D061" opacity="0.9" />
+  <rect x="306" y="256" width="56" height="18" rx="9" fill="#C4B5FD" opacity="0.7" />
+</svg>
