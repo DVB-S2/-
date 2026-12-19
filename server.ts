@@ -1509,7 +1509,7 @@ jobs:
 
       - name: Install dependencies and build Sales App ONLY bundle
         run: |
-          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          npm ci --legacy-peer-deps
           npm run build
           rm -f dist/driver.html dist/driver-sw.js dist/driver-icon.svg dist/driver-*.png dist/*.ico
 
@@ -1603,7 +1603,7 @@ jobs:
 
       - name: Install dependencies and isolate Driver App ONLY bundle
         run: |
-          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          npm ci --legacy-peer-deps
           npm run build
           mv dist/driver.html dist/index.html
           rm -f dist/sw.js dist/manifest.webmanifest dist/pwa-*.png dist/apple-touch-icon.png dist/icon.svg dist/*.ico
