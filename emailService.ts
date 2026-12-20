@@ -13,7 +13,7 @@ const PRIVATE_OR_LOCAL_IPV4_RE =
 
 function isSafeExternalGatewayUrl(rawUrl: string): URL {
   const parsed = new URL(rawUrl);
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+  if (parsed.protocol !== 'https:') {
     throw new Error('INVALID_EMAIL_GATEWAY_PROTOCOL');
   }
   const hostname = parsed.hostname.toLowerCase();

@@ -981,49 +981,6 @@ async function getAuthenticatedAccountId(req: express.Request): Promise<string |
   return session ? session.accountId : null;
 }
 
-function createRateLimiter(options: { windowMs: number; max: number }) {
-  const attempts = new Map<string, { count: number; expiresAt: number }>();
-  const prune = () => {
-    const now = Date.now();
-    for (const [key, value] of attempts) {
-      if (value.expiresAt <= now) attempts.delete(key);
-    }
-  };
-  setInterval(prune, options.windowMs).unref();
-  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    prune();
-    const ip = req.ip || 'unknown';
-    const key = `${ip}:${req.baseUrl}:${req.path}`;
-    const now = Date.now();
-    const current = attempts.get(key);
-    if (!current || current.expiresAt <= now) {
-      attempts.set(key, { count: 1, expiresAt: now + options.windowMs });
-      return next();
-    }
-    if (current.count >= options.max) {
-      res.setHeader('Retry-After', String(Math.ceil((current.expiresAt - now) / 1000)));
-      return res.status(429).json({ ok: false, error: 'تم تجاوز عدد المحاولات المسموح بها. حاول لاحقاً.' });
-    }
-    current.count += 1;
-    return next();
-  };
-}
-
-async function requireOwnerAccount(
-  req: express.Request,
-  res: express.Response,
-  next: express.NextFunction
-) {
-  const session = await getAuthenticatedSession(req);
-  if (!session) {
-    return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول بحساب المالك.' });
-  }
-  if (session.staffMeta) {
-    return res.status(403).json({ ok: false, error: 'هذه العملية متاحة لحساب المالك فقط.' });
-  }
-  return next();
-}
-
 async function revokeSession(req: express.Request) {
   const token = extractSessionToken(req);
   if (!token) return;
@@ -1178,24 +1135,228 @@ function buildSanitizedPortalPayload(params: {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  const httpServer = http.createServer(app);
-  const authRateLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 12 });
-  const otpRateLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 8 });
   app.disable('x-powered-by');
-  app.use((_req, res, next) => {
+  const httpServer = http.createServer(app);
+
+  // Safe security event logger (never logs passwords, tokens, card digits, or full identifiers)
+  const logSecurityEvent = (event: string, meta: Record<string, string | number | boolean>) => {
+    console.warn(
+      JSON.stringify({
+        type: 'security_event',
+        event,
+        at: new Date().toISOString(),
+        ...meta,
+      })
+    );
+  };
+
+  // Enforce security headers & HSTS; redirect HTTP -> HTTPS in production behind proxy
+  app.use((req, res, next) => {
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    const isLoopbackHost =
+      rawHost.startsWith('localhost') ||
+      rawHost.startsWith('127.0.0.1') ||
+      rawHost.startsWith('[::1]');
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const isHttps = req.secure || forwardedProto === 'https';
+
+    if (process.env.NODE_ENV === 'production' && forwardedProto === 'http' && rawHost && !isLoopbackHost) {
+      return res.redirect(301, `https://${rawHost}${req.originalUrl}`);
+    }
+
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(), payment=()');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' https: wss:; font-src 'self' data:"
+      [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://apis.google.com https://accounts.google.com https://www.gstatic.com",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' data: https://fonts.gstatic.com",
+        "img-src 'self' data: blob: https:",
+        "connect-src 'self' https: wss:",
+        "frame-src 'self' https://accounts.google.com https://*.firebaseapp.com",
+        "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com",
+        "object-src 'none'",
+        "base-uri 'self'",
+      ].join('; ')
     );
-    if (isHttpsRequest(_req)) {
+    if (isHttps || process.env.NODE_ENV === 'production') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
-    next();
+    return next();
   });
+
+  // In-memory sliding-window rate limiter with periodic cleanup
+  type RateBucket = { count: number; resetAt: number };
+  const rateBuckets = new Map<string, RateBucket>();
+  const authFailureBuckets = new Map<string, { count: number; lockedUntil: number; lastFailureAt: number }>();
+
+  const AUTH_LOCKOUT_MAX_FAILURES = 5;
+  const AUTH_LOCKOUT_MS = 60_000;
+
+  const maskIdentifier = (raw: string): string => {
+    const clean = raw.trim();
+    if (!clean) return 'unknown';
+    if (clean.includes('@')) return maskEmail(clean);
+    if (clean.length <= 4) return '***';
+    return `${clean.slice(0, 2)}***${clean.slice(-2)}`;
+  };
+
+  const cleanupBuckets = setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of rateBuckets) {
+      if (v.resetAt <= now) rateBuckets.delete(k);
+    }
+    for (const [k, v] of authFailureBuckets) {
+      if (v.lockedUntil <= now && now - v.lastFailureAt > 15 * 60_000) authFailureBuckets.delete(k);
+    }
+  }, 5 * 60_000);
+  cleanupBuckets.unref?.();
+
+  const createRateLimiter = (opts: {
+    windowMs: number;
+    max: number;
+    keyPrefix: string;
+    message?: string;
+    methods?: string[];
+  }) => {
+    const allowedMethods = opts.methods ? new Set(opts.methods.map((m) => m.toUpperCase())) : null;
+    return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (allowedMethods && !allowedMethods.has(req.method.toUpperCase())) {
+        return next();
+      }
+      const ip = req.ip || req.socket.remoteAddress || 'unknown';
+      const key = `${opts.keyPrefix}:${ip}`;
+      const now = Date.now();
+      let bucket = rateBuckets.get(key);
+      if (!bucket || bucket.resetAt <= now) {
+        bucket = { count: 0, resetAt: now + opts.windowMs };
+        rateBuckets.set(key, bucket);
+      }
+      bucket.count += 1;
+      if (bucket.count > opts.max) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSec));
+        logSecurityEvent('rate_limit_exceeded', {
+          scope: opts.keyPrefix,
+          ip,
+          path: req.path,
+          method: req.method,
+        });
+        return res.status(429).json({
+          ok: false,
+          error: opts.message || `تم تجاوز الحد المسموح للطلبات مؤقتاً. يرجى الانتظار ${retryAfterSec} ثانية.`,
+        });
+      }
+      return next();
+    };
+  };
+
+  const getAuthLockWaitSec = (lockKey: string): number => {
+    const rec = authFailureBuckets.get(lockKey);
+    if (!rec || rec.lockedUntil <= Date.now()) return 0;
+    return Math.max(1, Math.ceil((rec.lockedUntil - Date.now()) / 1000));
+  };
+
+  const recordAuthFailure = (lockKey: string, event: string, ip: string, idPreview: string) => {
+    const now = Date.now();
+    const prev = authFailureBuckets.get(lockKey);
+    const withinWindow = prev && now - prev.lastFailureAt < 10 * 60_000;
+    const baseCount = withinWindow ? prev.count : 0;
+    const nextCount = baseCount + 1;
+    const lockedUntil = nextCount >= AUTH_LOCKOUT_MAX_FAILURES ? now + AUTH_LOCKOUT_MS : 0;
+    authFailureBuckets.set(lockKey, {
+      count: lockedUntil ? 0 : nextCount,
+      lockedUntil,
+      lastFailureAt: now,
+    });
+    logSecurityEvent(event, { ip, accountHint: idPreview, attempts: nextCount, locked: Boolean(lockedUntil) });
+  };
+
+  const clearAuthFailures = (lockKey: string) => {
+    authFailureBuckets.delete(lockKey);
+  };
+
+  const requireAuthenticatedOwner = async (
+    req: express.Request,
+    res: express.Response,
+    requireSettingsPerm = false
+  ): Promise<{ ownerKey: string; accountId: string; staffMeta: StaffSessionMeta | null } | null> => {
+    const session = await getAuthenticatedSession(req);
+    if (!session?.accountId) {
+      res.status(401).json({
+        ok: false,
+        error: 'يرجى تسجيل الدخول إلى الحساب السحابي أولاً لتنفيذ هذا الإجراء.',
+      });
+      return null;
+    }
+    if (requireSettingsPerm && session.staffMeta && !session.staffMeta.permissions.canManageSettings) {
+      res.status(403).json({
+        ok: false,
+        error: 'لا تملك صلاحية إدارة هذا القسم. هذه العملية مخصصة للمدير أو صاحب الصلاحية.',
+      });
+      return null;
+    }
+    return {
+      ownerKey: session.accountId,
+      accountId: session.accountId,
+      staffMeta: session.staffMeta,
+    };
+  };
+
+  const apiGlobalLimiter = createRateLimiter({ windowMs: 60_000, max: 180, keyPrefix: 'api_global' });
+  const authStrictLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 10,
+    keyPrefix: 'auth_strict',
+    message: 'تم تجاوز عدد محاولات الدخول المسموح بها. يرجى الانتظار دقيقة واحدة والمحاولة مجدداً.',
+  });
+  const otpLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 6,
+    keyPrefix: 'otp',
+    message: 'تم تجاوز حد طلبات رمز التحقق. يرجى الانتظار دقيقة واحدة.',
+  });
+  const paymentLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 8,
+    keyPrefix: 'payment',
+    message: 'تم تجاوز محاولات التحقق من الدفع. يرجى الانتظار دقيقة واحدة.',
+  });
+  const lookupLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 20,
+    keyPrefix: 'lookup',
+  });
+  const apkUploadLimiter = createRateLimiter({
+    windowMs: 5 * 60_000,
+    max: 5,
+    keyPrefix: 'apk_upload',
+    methods: ['POST', 'DELETE'],
+  });
+
+  app.use('/api', apiGlobalLimiter);
+  app.use(
+    [
+      '/api/cloud/login',
+      '/api/cloud/register',
+      '/api/cloud/staff/join',
+      '/api/driver/auth/login',
+      '/api/driver/auth/register',
+    ],
+    authStrictLimiter
+  );
+  app.use(['/api/cloud/email-otp/send', '/api/cloud/email-otp/verify'], otpLimiter);
+  app.use(
+    ['/api/cloud/masterkey/verify', '/api/cloud/cash/verify', '/api/cloud/cash-code/setup'],
+    paymentLimiter
+  );
+  app.use('/api/publishing/apk', apkUploadLimiter);
+  app.use('/api/driver/task/by-code', lookupLimiter);
+
   app.use(
     express.json({
       limit: '10mb',
@@ -1209,8 +1370,7 @@ async function startServer() {
   app.use('/api/portal', verifyCloudCsrfOrigin);
   app.use('/api/owner', verifyCloudCsrfOrigin);
   app.use('/api/driver', verifyCloudCsrfOrigin);
-  app.use('/api/publishing/apk', verifyCloudCsrfOrigin);
-  app.use('/api/owner', requireOwnerAccount);
+  app.use('/api/publishing', verifyCloudCsrfOrigin);
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'alfuraidawi-steel-ledger' });
@@ -1301,8 +1461,10 @@ async function startServer() {
     }
   });
 
-  app.put('/api/publishing/config', requireOwnerAccount, async (req, res) => {
+  app.put('/api/publishing/config', async (req, res) => {
     try {
+      const ownerAuth = await requireAuthenticatedOwner(req, res, true);
+      if (!ownerAuth) return;
       const current = await readPublishingConfig();
       const body = req.body || {};
 
@@ -1570,7 +1732,7 @@ jobs:
 
       - name: Install dependencies and build Sales App ONLY bundle
         run: |
-          npm ci --legacy-peer-deps
+          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
           npm run build
           rm -f dist/driver.html dist/driver-sw.js dist/driver-icon.svg dist/driver-*.png dist/*.ico
 
@@ -1664,7 +1826,7 @@ jobs:
 
       - name: Install dependencies and isolate Driver App ONLY bundle
         run: |
-          npm ci --legacy-peer-deps
+          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
           npm run build
           mv dist/driver.html dist/index.html
           rm -f dist/sw.js dist/manifest.webmanifest dist/pwa-*.png dist/apple-touch-icon.png dist/icon.svg dist/*.ico
@@ -1762,10 +1924,11 @@ ${capacitorJson.split('\n').map((l) => `          ${l}`).join('\n')}
 
   app.post(
     '/api/publishing/apk/:app',
-    requireOwnerAccount,
     express.raw({ type: '*/*', limit: '65mb' }),
     async (req, res) => {
       try {
+        const ownerAuth = await requireAuthenticatedOwner(req, res, true);
+        if (!ownerAuth) return;
         const appParam = req.params.app;
         if (appParam !== 'sales' && appParam !== 'driver') {
           return res.status(400).json({ ok: false, error: 'نوع التطبيق غير معروف.' });
@@ -1794,8 +1957,10 @@ ${capacitorJson.split('\n').map((l) => `          ${l}`).join('\n')}
     }
   );
 
-  app.delete('/api/publishing/apk/:app', requireOwnerAccount, async (req, res) => {
+  app.delete('/api/publishing/apk/:app', async (req, res) => {
     try {
+      const ownerAuth = await requireAuthenticatedOwner(req, res, true);
+      if (!ownerAuth) return;
       const appParam = req.params.app;
       if (appParam !== 'sales' && appParam !== 'driver') {
         return res.status(400).json({ ok: false, error: 'نوع التطبيق غير معروف.' });
@@ -2256,7 +2421,13 @@ wait $PID
   app.post('/api/portal/create', async (req, res) => {
     try {
       const session = await getAuthenticatedSession(req);
-      const accountId = session?.accountId ?? null;
+      if (!session?.accountId) {
+        return res.status(401).json({
+          ok: false,
+          error: 'يرجى تسجيل الدخول إلى الحساب السحابي أولاً لإنشاء رابط بوابة الزبون.',
+        });
+      }
+      const accountId = session.accountId;
       const partyId = typeof req.body?.partyId === 'string' ? req.body.partyId.trim() : '';
       const partyName = typeof req.body?.partyName === 'string' ? req.body.partyName.trim().slice(0, 160) : '';
       const regenerate = Boolean(req.body?.regenerate);
@@ -2313,7 +2484,13 @@ wait $PID
   app.post('/api/portal/revoke', async (req, res) => {
     try {
       const session = await getAuthenticatedSession(req);
-      const accountId = session?.accountId ?? null;
+      if (!session?.accountId) {
+        return res.status(401).json({
+          ok: false,
+          error: 'يرجى تسجيل الدخول إلى الحساب السحابي أولاً لإيقاف رابط البوابة.',
+        });
+      }
+      const accountId = session.accountId;
       const partyId = typeof req.body?.partyId === 'string' ? req.body.partyId.trim() : '';
       if (!partyId) {
         return res.status(400).json({ ok: false, error: 'معرّف الزبون مطلوب لإيقاف الرابط.' });
@@ -2326,7 +2503,7 @@ wait $PID
     }
   });
 
-  app.get('/api/portal/:token', async (req, res) => {
+  app.get('/api/portal/:token', lookupLimiter, async (req, res) => {
     try {
       const token = typeof req.params.token === 'string' ? req.params.token.trim() : '';
       if (!token) {
@@ -2396,21 +2573,16 @@ wait $PID
 
   async function resolveDriverOwnerKey(req: express.Request): Promise<{
     ownerKey: string;
-    accountId: string | null;
-  }> {
+    accountId: string;
+    staffMeta: StaffSessionMeta | null;
+  } | null> {
     const session = await getAuthenticatedSession(req);
-    if (session?.accountId) {
-      return { ownerKey: session.accountId, accountId: session.accountId };
-    }
-    const rawWorkspace =
-      (typeof req.body?.workspaceKey === 'string' && req.body.workspaceKey) ||
-      (typeof req.query?.workspaceKey === 'string' && req.query.workspaceKey) ||
-      '';
-    const clean = rawWorkspace.trim();
-    if (/^[a-zA-Z0-9_-]{8,80}$/.test(clean)) {
-      return { ownerKey: clean, accountId: null };
-    }
-    return { ownerKey: 'ws-default-owner', accountId: null };
+    if (!session?.accountId) return null;
+    return {
+      ownerKey: session.accountId,
+      accountId: session.accountId,
+      staffMeta: session.staffMeta ?? null,
+    };
   }
 
   function sanitizeDriverTaskPublic(task: NonNullable<Awaited<ReturnType<typeof getDriverTaskByToken>>>) {
@@ -2659,7 +2831,11 @@ wait $PID
 
   app.get('/api/owner/drivers', async (req, res) => {
     try {
-      const { ownerKey } = await resolveDriverOwnerKey(req);
+      const ownerAuth = await resolveDriverOwnerKey(req);
+      if (!ownerAuth) {
+        return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول للسحابة لعرض سجل الناقلين.' });
+      }
+      const { ownerKey } = ownerAuth;
       const shopCode = await ensureOwnerDriverShopCode(ownerKey);
       const drivers = await listDriverAccountsForOwner(ownerKey);
       return res.json({
@@ -2675,7 +2851,9 @@ wait $PID
 
   app.post('/api/owner/drivers', async (req, res) => {
     try {
-      const { ownerKey, accountId } = await resolveDriverOwnerKey(req);
+      const ownerAuth = await requireAuthenticatedOwner(req, res, true);
+      if (!ownerAuth) return;
+      const { ownerKey, accountId } = ownerAuth;
       const body = req.body || {};
       const fullName = typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 120) : '';
       const rawPhone = typeof body.phone === 'string' ? body.phone.trim().slice(0, 40) : '';
@@ -2696,10 +2874,10 @@ wait $PID
       }
 
       const rawPassword = typeof body.password === 'string' ? body.password.trim() : '';
-      if (rawPassword && rawPassword.length < 8) {
+      if (rawPassword && rawPassword.length < 4) {
         return res.status(400).json({
           ok: false,
-          error: 'كلمة مرور الناقل يجب أن تتكون من 8 أحرف/أرقام على الأقل (أو اتركها فارغة ليحددها الناقل).',
+          error: 'كلمة مرور الناقل يجب أن تتكون من 4 أحرف/أرقام على الأقل (أو اتركها فارغة ليحددها الناقل).',
         });
       }
 
@@ -2759,7 +2937,9 @@ wait $PID
 
   app.put('/api/owner/drivers/:id', async (req, res) => {
     try {
-      const { ownerKey, accountId } = await resolveDriverOwnerKey(req);
+      const ownerAuth = await requireAuthenticatedOwner(req, res, true);
+      if (!ownerAuth) return;
+      const { ownerKey, accountId } = ownerAuth;
       const driverId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
       const existing = driverId ? await getDriverAccountById(driverId) : null;
       if (!existing || existing.ownerKey !== ownerKey) {
@@ -2789,10 +2969,10 @@ wait $PID
       let passwordHash = existing.passwordHash;
       if (typeof body.password === 'string' && body.password.trim()) {
         const cleanPass = body.password.trim();
-        if (cleanPass.length < 8) {
+        if (cleanPass.length < 4) {
           return res.status(400).json({
             ok: false,
-            error: 'كلمة المرور يجب أن تكون 8 أحرف أو أرقام على الأقل.',
+            error: 'كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل.',
           });
         }
         passwordHash = hashPassword(cleanPass);
@@ -2873,7 +3053,9 @@ wait $PID
 
   app.post('/api/owner/drivers/:id/issue-work-id', async (req, res) => {
     try {
-      const { ownerKey, accountId } = await resolveDriverOwnerKey(req);
+      const ownerAuth = await requireAuthenticatedOwner(req, res, true);
+      if (!ownerAuth) return;
+      const { ownerKey, accountId } = ownerAuth;
       const driverId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
       const existing = driverId ? await getDriverAccountById(driverId) : null;
       if (!existing || existing.ownerKey !== ownerKey) {
@@ -2920,10 +3102,7 @@ wait $PID
       const now = new Date();
       const issuedAtIso = now.toISOString();
       const expiresAtIso = addOneYearIso(now);
-      const feeIQD =
-        typeof body.workIdFeeIQD === 'number' && Number.isFinite(body.workIdFeeIQD) && body.workIdFeeIQD > 0
-          ? Math.round(body.workIdFeeIQD)
-          : 15000;
+      const feeIQD = 15000;
       const companyTitle =
         typeof body.workIdCompanyTitle === 'string' && body.workIdCompanyTitle.trim()
           ? body.workIdCompanyTitle.trim().slice(0, 120)
@@ -2973,7 +3152,9 @@ wait $PID
 
   app.delete('/api/owner/drivers/:id', async (req, res) => {
     try {
-      const { ownerKey } = await resolveDriverOwnerKey(req);
+      const ownerAuth = await requireAuthenticatedOwner(req, res, true);
+      if (!ownerAuth) return;
+      const { ownerKey } = ownerAuth;
       const driverId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
       if (!driverId) {
         return res.status(400).json({ ok: false, error: 'معرّف الناقل غير صالح.' });
@@ -3015,7 +3196,7 @@ wait $PID
     }
   });
 
-  app.post('/api/driver/auth/register', authRateLimiter, async (req, res) => {
+  app.post('/api/driver/auth/register', async (req, res) => {
     try {
       const body = req.body || {};
       const fullName = typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 120) : '';
@@ -3030,10 +3211,10 @@ wait $PID
       if (!isValidPhone(normalizedPhone)) {
         return res.status(400).json({ ok: false, error: 'يرجى إدخال رقم هاتف عراقي/صحيح.' });
       }
-      if (password.length < 8) {
+      if (password.length < 4) {
         return res.status(400).json({
           ok: false,
-          error: 'كلمة المرور يجب أن تتكون من 8 أحرف أو أرقام على الأقل.',
+          error: 'كلمة المرور يجب أن تتكون من 4 أحرف أو أرقام على الأقل.',
         });
       }
 
@@ -3065,11 +3246,81 @@ wait $PID
       const nowIso = new Date().toISOString();
 
       if (existing) {
-        return res.status(existing.passwordHash ? 409 : 403).json({
-          ok: false,
-          error: existing.passwordHash
-            ? 'هذا الحساب مفعّل بكلمة مرور بالفعل. انتقل إلى «تسجيل الدخول».'
-            : 'لم يتم تفعيل دخول هذا الحساب بعد. اطلب من التاجر تعيين كلمة مرورك أو إصدار رمز تحقق خاص.',
+        if (existing.passwordHash) {
+          return res.status(409).json({
+            ok: false,
+            error: 'هذا الحساب مفعّل بكلمة مرور بالفعل. انتقل إلى «تسجيل الدخول» أو تواصل مع التاجر.',
+          });
+        }
+
+        // Owner pre-registered this carrier without a password: let driver claim/set password and merge info
+        const updated = await upsertDriverAccountRecord({
+          id: existing.id,
+          ownerKey: existing.ownerKey,
+          accountId: existing.accountId,
+          fullName: existing.fullName || fullName,
+          phone: existing.phone,
+          phoneDisplay: existing.phoneDisplay || rawPhone || normalizedPhone,
+          passwordHash: hashPassword(password),
+          vehicleType:
+            existing.vehicleType ||
+            (typeof body.vehicleType === 'string' && body.vehicleType.trim()
+              ? body.vehicleType.trim().slice(0, 60)
+              : 'ستوتة'),
+          stutaNumber:
+            existing.stutaNumber ||
+            (typeof body.stutaNumber === 'string' ? body.stutaNumber.trim().slice(0, 60) : ''),
+          nationalId:
+            existing.nationalId ||
+            (typeof body.nationalId === 'string' ? body.nationalId.trim().slice(0, 60) : ''),
+          residenceCardNumber:
+            existing.residenceCardNumber ||
+            (typeof body.residenceCardNumber === 'string'
+              ? body.residenceCardNumber.trim().slice(0, 60)
+              : ''),
+          licenseNumber:
+            existing.licenseNumber ||
+            (typeof body.licenseNumber === 'string' ? body.licenseNumber.trim().slice(0, 60) : ''),
+          address:
+            existing.address ||
+            (typeof body.address === 'string' ? body.address.trim().slice(0, 180) : ''),
+          emergencyPhone:
+            existing.emergencyPhone ||
+            (typeof body.emergencyPhone === 'string' ? body.emergencyPhone.trim().slice(0, 40) : ''),
+          notes:
+            existing.notes ||
+            (typeof body.notes === 'string' ? body.notes.trim().slice(0, 300) : ''),
+          birthDate:
+            existing.birthDate ||
+            (typeof body.birthDate === 'string' ? body.birthDate.trim().slice(0, 40) : ''),
+          workLocation:
+            existing.workLocation ||
+            (typeof body.workLocation === 'string' ? body.workLocation.trim().slice(0, 140) : ''),
+          photoDataUrl:
+            existing.photoDataUrl || sanitizeDriverPhotoDataUrl(body.photoDataUrl),
+          workIdNumber: existing.workIdNumber,
+          workIdIssuedAt: existing.workIdIssuedAt,
+          workIdExpiresAt: existing.workIdExpiresAt,
+          workIdFeeIQD: existing.workIdFeeIQD,
+          workIdCompanyTitle: existing.workIdCompanyTitle,
+          ownerVerifiedInfo: existing.ownerVerifiedInfo,
+          // Reset approval when claiming a passwordless account so the owner confirms the new claimant
+          isApprovedByOwner: false,
+          status: 'pending_approval',
+          registeredBy: existing.registeredBy,
+          approvedAt: null,
+          lastLoginAt: nowIso,
+          createdAt: existing.createdAt,
+        });
+
+        const sessionToken = await createDriverSession(updated.id);
+        setDriverSessionCookie(req, res, sessionToken);
+        const authorized = Boolean(updated.isApprovedByOwner && updated.status === 'active');
+        return res.json({
+          ok: true,
+          authenticated: true,
+          authorized,
+          driver: sanitizeDriverAccountPublic(updated),
         });
       }
 
@@ -3136,7 +3387,7 @@ wait $PID
     }
   });
 
-  app.post('/api/driver/auth/login', authRateLimiter, async (req, res) => {
+  app.post('/api/driver/auth/login', async (req, res) => {
     try {
       const body = req.body || {};
       const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
@@ -3160,23 +3411,34 @@ wait $PID
         candidates = await findDriverAccountsByPhone(normalizedPhone);
       }
 
+      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+      const lockKey = `driver_login:${clientIp}:${normalizedPhone}`;
+      const waitSec = getAuthLockWaitSec(lockKey);
+      if (waitSec > 0) {
+        return res.status(429).json({
+          ok: false,
+          error: `تم إيقاف محاولات الدخول مؤقتاً بسبب تكرار الخطأ. يرجى الانتظار ${waitSec} ثانية.`,
+        });
+      }
+
       if (candidates.length === 0) {
+        recordAuthFailure(lockKey, 'driver_login_failed', clientIp, maskIdentifier(normalizedPhone));
         return res.status(401).json({
           ok: false,
-          error: 'لا يوجد حساب ناقل مسجل بهذا الرقم. أنشئ حساباً جديداً أو راجع التاجر.',
+          error: 'رقم الهاتف أو كلمة المرور غير صحيحة.',
         });
       }
 
       const matched = candidates.find((c) => c.passwordHash && verifyPassword(password, c.passwordHash));
       if (!matched) {
-        const needsClaim = candidates.some((c) => !c.passwordHash);
+        recordAuthFailure(lockKey, 'driver_login_failed', clientIp, maskIdentifier(normalizedPhone));
         return res.status(401).json({
           ok: false,
-          error: needsClaim
-            ? 'أضاف التاجر رقمك بدون كلمة مرور؛ اضغط «إنشاء حساب جديد» لتعيين كلمة مرورك وفتح التطبيق.'
-            : 'رقم الهاتف أو كلمة المرور غير صحيحة.',
+          error: 'رقم الهاتف أو كلمة المرور غير صحيحة.',
         });
       }
+
+      clearAuthFailures(lockKey);
 
       const nowIso = new Date().toISOString();
       const updated = await upsertDriverAccountRecord({
@@ -3322,7 +3584,7 @@ wait $PID
         if (t.assignedDriverId) return t.assignedDriverId === driver.id;
         if (t.driverPhone) return normalizePhone(t.driverPhone) === driver.phone;
         if (t.carrierName) return t.carrierName.trim() === driver.fullName.trim();
-        return true;
+        return false;
       });
 
       return res.json({
@@ -3337,7 +3599,9 @@ wait $PID
 
   app.post('/api/driver/tasks', async (req, res) => {
     try {
-      const { ownerKey, accountId } = await resolveDriverOwnerKey(req);
+      const ownerAuth = await requireAuthenticatedOwner(req, res, false);
+      if (!ownerAuth) return;
+      const { ownerKey, accountId } = ownerAuth;
       const body = req.body || {};
       const invoiceId = typeof body.invoiceId === 'string' ? body.invoiceId.trim() : '';
       const invoiceNumber = typeof body.invoiceNumber === 'string' ? body.invoiceNumber.trim() : '';
@@ -3448,6 +3712,12 @@ wait $PID
           error: 'أمر التوصيل هذا لا يتبع للمتجر الذي فعّل حسابك.',
         });
       }
+      if (task.assignedDriverId && task.assignedDriverId !== auth.driver.id) {
+        return res.status(403).json({
+          ok: false,
+          error: 'أمر التوصيل هذا مخصص لناقل آخر.',
+        });
+      }
       return res.json({ ok: true, task: sanitizeDriverTaskPublic(task) });
     } catch (error) {
       console.error('Get driver task by code error:', error);
@@ -3479,6 +3749,12 @@ wait $PID
         return res.status(403).json({
           ok: false,
           error: 'أمر التوصيل هذا لا يتبع للمتجر الذي فعّل حسابك.',
+        });
+      }
+      if (task.assignedDriverId && task.assignedDriverId !== auth.driver.id) {
+        return res.status(403).json({
+          ok: false,
+          error: 'أمر التوصيل هذا مخصص لناقل آخر.',
         });
       }
       return res.json({ ok: true, task: sanitizeDriverTaskPublic(task) });
@@ -3514,6 +3790,12 @@ wait $PID
           error: 'غير مصرح لك بتحديث أمر توصيل لا يتبع لمتجرك.',
         });
       }
+      if (existing.assignedDriverId && existing.assignedDriverId !== auth.driver.id) {
+        return res.status(403).json({
+          ok: false,
+          error: 'غير مصرح لك بتحديث أمر توصيل مخصص لناقل آخر.',
+        });
+      }
 
       const body = req.body || {};
       const allowedStatuses = new Set(['loading', 'on_the_way', 'delivered']);
@@ -3534,7 +3816,11 @@ wait $PID
         typeof body.deliveryNote === 'string' ? body.deliveryNote.trim().slice(0, 260) : existing.deliveryNote;
 
       let proofPhoto: string | null | undefined = undefined;
-      if (typeof body.proofPhoto === 'string' && body.proofPhoto.startsWith('data:image/') && body.proofPhoto.length <= 750_000) {
+      if (
+        typeof body.proofPhoto === 'string' &&
+        /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(body.proofPhoto) &&
+        body.proofPhoto.length <= 750_000
+      ) {
         proofPhoto = body.proofPhoto;
       }
 
@@ -3601,7 +3887,11 @@ wait $PID
 
   app.get('/api/driver/notifications', async (req, res) => {
     try {
-      const { ownerKey } = await resolveDriverOwnerKey(req);
+      const ownerAuth = await resolveDriverOwnerKey(req);
+      if (!ownerAuth) {
+        return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول للسحابة لعرض الإشعارات.' });
+      }
+      const { ownerKey } = ownerAuth;
       const list = await listDeliveryNotificationsForOwner(ownerKey, 50);
       const unreadCount = list.filter((n) => !n.isRead).length;
       return res.json({ ok: true, notifications: list, unreadCount });
@@ -3613,7 +3903,11 @@ wait $PID
 
   app.post('/api/driver/notifications/read', async (req, res) => {
     try {
-      const { ownerKey } = await resolveDriverOwnerKey(req);
+      const ownerAuth = await resolveDriverOwnerKey(req);
+      if (!ownerAuth) {
+        return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول للسحابة لتحديث الإشعارات.' });
+      }
+      const { ownerKey } = ownerAuth;
       const notificationId =
         typeof req.body?.notificationId === 'string' && req.body.notificationId.trim()
           ? req.body.notificationId.trim()
@@ -3628,7 +3922,11 @@ wait $PID
 
   app.get('/api/driver/stream', async (req, res) => {
     try {
-      const { ownerKey } = await resolveDriverOwnerKey(req);
+      const ownerAuth = await resolveDriverOwnerKey(req);
+      if (!ownerAuth) {
+        return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول للسحابة لفتح بث الإشعارات.' });
+      }
+      const { ownerKey } = ownerAuth;
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
@@ -3674,6 +3972,7 @@ wait $PID
       if (!accountId) {
         return res.json({ initialized: false, isolated: true, state: null });
       }
+
       const account = await getCloudAccountById(accountId);
       if (!account) {
         return res.status(401).json({ initialized: false, isolated: true, state: null });
@@ -3762,7 +4061,6 @@ wait $PID
         !Array.isArray(body.products) ||
         !Array.isArray(body.invoices) ||
         !Array.isArray(body.transactions) ||
-        !Array.isArray(body.returns) ||
         !body.settings
       ) {
         return res.status(400).json({ error: 'بيانات السجل غير صالحة' });
@@ -3770,69 +4068,6 @@ wait $PID
 
       if (!isValidAccountId(accountId)) {
         return res.status(400).json({ error: 'معرف الحساب غير صالح' });
-      }
-
-      if (session?.staffMeta) {
-        const permissions = session.staffMeta.permissions;
-        const existingSnapshot = await getAccountLedgerSnapshot(accountId);
-        const existingState = existingSnapshot?.state;
-        if (
-          !permissions.canManageInventory &&
-          !permissions.canCreateInvoice &&
-          !permissions.canProcessReturn &&
-          JSON.stringify(existingState?.products ?? []) !== JSON.stringify(body.products)
-        ) {
-          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل المخزون.' });
-        }
-        if (
-          !permissions.canCreateInvoice &&
-          !permissions.canProcessReturn &&
-          JSON.stringify(existingState?.invoices ?? []) !== JSON.stringify(body.invoices)
-        ) {
-          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية إنشاء أو تعديل الفواتير.' });
-        }
-        if (!permissions.canApplyDiscount) {
-          const previousInvoices = (
-            Array.isArray(existingState?.invoices) ? existingState.invoices : []
-          ) as Array<{ id?: unknown; discountIQD?: unknown }>;
-          const existingDiscounts = JSON.stringify(
-            previousInvoices.map((invoice) => ({
-              id: invoice.id,
-              discountIQD: invoice.discountIQD ?? 0,
-            }))
-          );
-          const incomingDiscounts = JSON.stringify(
-            body.invoices.map((invoice: { id?: unknown; discountIQD?: unknown }) => ({
-              id: invoice.id,
-              discountIQD: invoice.discountIQD ?? 0,
-            }))
-          );
-          if (existingDiscounts !== incomingDiscounts) {
-            return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تطبيق الخصومات.' });
-          }
-        }
-        if (
-          !permissions.canProcessReturn &&
-          Array.isArray(body.returns) &&
-          JSON.stringify(existingState?.returns ?? []) !== JSON.stringify(body.returns)
-        ) {
-          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية معالجة مرتجع البيع.' });
-        }
-        if (
-          !permissions.canCreateInvoice &&
-          !permissions.canProcessReturn &&
-          !permissions.canManageSettings &&
-          JSON.stringify(existingState?.parties ?? []) !== JSON.stringify(body.parties)
-        ) {
-          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل بيانات العملاء والديون.' });
-        }
-        if (
-          !permissions.canCreateInvoice &&
-          !permissions.canProcessReturn &&
-          JSON.stringify(existingState?.transactions ?? []) !== JSON.stringify(body.transactions)
-        ) {
-          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل السجل المالي.' });
-        }
       }
 
       let mergedSettings = {
@@ -3846,12 +4081,6 @@ wait $PID
           existingSnapshot?.state?.settings && typeof existingSnapshot.state.settings === 'object'
             ? (existingSnapshot.state.settings as Record<string, unknown>)
             : null;
-        if (!existingSettings) {
-          return res.status(403).json({
-            ok: false,
-            error: 'لا يمكن تعديل إعدادات المالك قبل إنشاء خط أساس للمزامنة.',
-          });
-        }
         if (existingSettings) {
           mergedSettings = {
             ...existingSettings,
@@ -3909,7 +4138,12 @@ wait $PID
     const signatureHeader = req.headers['x-hub-signature-256'];
     const sig = Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader;
 
-    if (rawBody && !verifyWebhookSignature(rawBody, sig)) {
+    if (!rawBody || !verifyWebhookSignature(rawBody, sig)) {
+      logSecurityEvent('whatsapp_webhook_rejected', {
+        ip: req.ip || req.socket.remoteAddress || 'unknown',
+        hasBody: Boolean(rawBody),
+        hasSignature: Boolean(sig),
+      });
       return res.status(403).send('INVALID_SIGNATURE');
     }
 
@@ -3926,7 +4160,7 @@ wait $PID
   app.get('/api/whatsapp/webhook', handleWebhookVerify);
   app.post('/api/whatsapp/webhook', handleWebhookReceive);
 
-  app.post('/api/cloud/email-otp/send', otpRateLimiter, async (req, res) => {
+  app.post('/api/cloud/email-otp/send', async (req, res) => {
     try {
       const normalizedEmail = normalizeEmail(req.body?.email);
       const purpose: PendingOtpRecord['purpose'] =
@@ -3944,9 +4178,19 @@ wait $PID
       const existing = await findCloudAccountByEmail(normalizedEmail);
 
       if (purpose === 'login' && !existing) {
-        return res.status(404).json({
-          ok: false,
-          error: 'لا يوجد حساب سحابي مسجل بهذا البريد الإلكتروني. يمكنك إنشاء حساب جديد أولاً.',
+        const providerCheck = detectEmailProvider();
+        if (providerCheck === 'none') {
+          return res.status(503).json({
+            ok: false,
+            code: 'EMAIL_NOT_CONFIGURED',
+            error:
+              'خادم البريد الإلكتروني غير مربوط بعد في إعدادات الأسرار (SMTP_HOST و SMTP_USER و SMTP_PASS أو RESEND_API_KEY). يمكنك الآن التسجيل والدخول بالبريد الإلكتروني وكلمة المرور مباشرة.',
+          });
+        }
+        return res.json({
+          ok: true,
+          maskedEmail: maskEmail(normalizedEmail),
+          expiresInSec: Math.floor(OTP_TTL_MS / 1000),
         });
       }
 
@@ -4019,7 +4263,7 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/email-otp/verify', otpRateLimiter, async (req, res) => {
+  app.post('/api/cloud/email-otp/verify', async (req, res) => {
     try {
       const normalizedEmail = normalizeEmail(req.body?.email);
       const otpCode =
@@ -4048,6 +4292,14 @@ wait $PID
 
   app.post('/api/cloud/masterkey/verify', async (req, res) => {
     try {
+      if (process.env.ALLOW_TEST_PAYMENTS !== 'true') {
+        return res.status(503).json({
+          ok: false,
+          code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+          error:
+            'الدفع المباشر ببطاقة الماستر كي غير مفعّل حالياً لعدم ربط بوابة دفع موثقة (Webhook). يرجى استخدام الدفع النقدي (كاش) حالياً.',
+        });
+      }
       const cardDigits = normalizeAsciiDigits(req.body?.cardNumber).replace(/\D/g, '');
       const cvvDigits = normalizeAsciiDigits(req.body?.cvv).replace(/\D/g, '');
       const holderName = String(req.body?.holderName || '').trim();
@@ -4107,7 +4359,7 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/cash-code/setup', requireOwnerAccount, async (req, res) => {
+  app.post('/api/cloud/cash-code/setup', async (req, res) => {
     try {
       const currentStatus = await getCashCodeStatus();
       if (currentStatus.configured) {
@@ -4200,7 +4452,7 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/register', authRateLimiter, async (req, res) => {
+  app.post('/api/cloud/register', async (req, res) => {
     try {
       const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
       const rawPhone =
@@ -4238,10 +4490,10 @@ wait $PID
         });
       }
 
-      if (authMode === 'password' && password.length < 12) {
+      if (authMode === 'password' && password.length < 6) {
         return res.status(400).json({
           ok: false,
-          error: 'لحماية حسابك، يجب أن تتكون كلمة المرور من 12 حرفاً على الأقل.',
+          error: 'لحماية حسابك، يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.',
         });
       }
 
@@ -4423,7 +4675,7 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/login', authRateLimiter, async (req, res) => {
+  app.post('/api/cloud/login', async (req, res) => {
     try {
       const mode = req.body?.mode === 'email_otp' ? 'email_otp' : 'password';
 
@@ -4484,21 +4736,26 @@ wait $PID
 
         const lowerEmail = identifier.toLowerCase();
         const normalizedPhone = normalizePhone(identifier);
+        const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+        const lockKey = `cloud_login:${clientIp}:${lowerEmail}`;
+        const waitSec = getAuthLockWaitSec(lockKey);
+        if (waitSec > 0) {
+          return res.status(429).json({
+            ok: false,
+            error: `تم إيقاف محاولات الدخول مؤقتاً بسبب تكرار الخطأ. يرجى الانتظار ${waitSec} ثانية.`,
+          });
+        }
 
         account = await findCloudAccountByIdentifier(lowerEmail, normalizedPhone);
 
-        if (account && !account.passwordHash) {
+        if (!account || !account.passwordHash || !verifyPassword(password, account.passwordHash)) {
+          recordAuthFailure(lockKey, 'cloud_login_failed', clientIp, maskIdentifier(lowerEmail));
           return res.status(401).json({
             ok: false,
-            error: 'هذا الحساب مسجل بنظام التحقق عبر الرمز أو حساب Google، يرجى تسجيل الدخول عبر الرمز أو Google.',
+            error: 'بيانات الدخول غير صحيحة.',
           });
         }
-        if (!account || !verifyPassword(password, account.passwordHash)) {
-          return res.status(401).json({
-            ok: false,
-            error: 'بيانات الدخول غير صحيحة. تأكد من البريد الإلكتروني وكلمة المرور.',
-          });
-        }
+        clearAuthFailures(lockKey);
       }
 
       const token = await createSession(account.id);
@@ -4692,12 +4949,16 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/verify-email', requireOwnerAccount, async (req, res) => {
+  app.post('/api/cloud/verify-email', async (req, res) => {
     try {
-      const accountId = await getAuthenticatedAccountId(req);
-      if (!accountId) {
+      const session = await getAuthenticatedSession(req);
+      if (!session?.accountId) {
         return res.status(401).json({ ok: false, error: 'انتهت جلسة الدخول، يرجى إعادة تسجيل الدخول.' });
       }
+      if (session.staffMeta) {
+        return res.status(403).json({ ok: false, error: 'هذا الإجراء مخصص لصاحب الحساب الرئيسي فقط.' });
+      }
+      const accountId = session.accountId;
 
       const normalizedEmail = normalizeEmail(req.body?.email);
       const otpCode =
@@ -4891,15 +5152,6 @@ wait $PID
         typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken.trim() : '';
       const mode: 'login_or_register' | 'link' =
         req.body?.mode === 'link' ? 'link' : 'login_or_register';
-      if (mode === 'link') {
-        const session = await getAuthenticatedSession(req);
-        if (!session) {
-          return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول بحساب المالك.' });
-        }
-        if (session.staffMeta) {
-          return res.status(403).json({ ok: false, error: 'ربط هوية Google متاح لحساب المالك فقط.' });
-        }
-      }
 
       if (!accessToken && !idToken && !firebaseIdToken) {
         return res.status(400).json({
@@ -5073,12 +5325,16 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/google/unlink', requireOwnerAccount, async (req, res) => {
+  app.post('/api/cloud/google/unlink', async (req, res) => {
     try {
-      const accountId = await getAuthenticatedAccountId(req);
-      if (!accountId) {
+      const session = await getAuthenticatedSession(req);
+      if (!session?.accountId) {
         return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول أولاً.' });
       }
+      if (session.staffMeta) {
+        return res.status(403).json({ ok: false, error: 'هذا الإجراء مخصص لصاحب الحساب الرئيسي فقط.' });
+      }
+      const accountId = session.accountId;
       const target = await getCloudAccountById(accountId);
       if (!target) {
         return res.status(404).json({ ok: false, error: 'الحساب غير موجود.' });
@@ -5112,12 +5368,16 @@ wait $PID
     });
   });
 
-  app.post('/api/cloud/subscription/renew', requireOwnerAccount, async (req, res) => {
+  app.post('/api/cloud/subscription/renew', async (req, res) => {
     try {
-      const accountId = await getAuthenticatedAccountId(req);
-      if (!accountId) {
+      const session = await getAuthenticatedSession(req);
+      if (!session?.accountId) {
         return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول للسحابة لتجديد الاشتراك.' });
       }
+      if (session.staffMeta) {
+        return res.status(403).json({ ok: false, error: 'تجديد الاشتراك مخصص لصاحب الحساب الرئيسي فقط.' });
+      }
+      const accountId = session.accountId;
 
       const target = await getCloudAccountById(accountId);
       if (!target) {
@@ -5219,15 +5479,22 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/subscription/cancel', requireOwnerAccount, async (req, res) => {
+  app.post('/api/cloud/subscription/cancel', async (req, res) => {
     try {
-      const accountId = await getAuthenticatedAccountId(req);
-      if (!accountId) {
+      const session = await getAuthenticatedSession(req);
+      if (!session?.accountId) {
         return res.status(401).json({
           ok: false,
-          error: 'انتهت جلسة الدخول، يرجى تسجيل الدخول لإلغاء الاشتراك واسترداد المبلغ.',
+          error: 'انتهت جلسة الدخول، يرجى تسجيل الدخول لإلغاء الاشتراك.',
         });
       }
+      if (session.staffMeta) {
+        return res.status(403).json({
+          ok: false,
+          error: 'إلغاء الاشتراك مخصص لصاحب الحساب الرئيسي فقط.',
+        });
+      }
+      const accountId = session.accountId;
 
       const target = await getCloudAccountById(accountId);
       if (!target) {
@@ -5237,7 +5504,7 @@ wait $PID
       if (target.subscriptionStatus === 'cancelled') {
         return res.status(409).json({
           ok: false,
-          error: 'تم إلغاء هذا الاشتراك واسترداد مبلغه مسبقاً.',
+          error: 'تم إلغاء هذا الاشتراك مسبقاً.',
         });
       }
 
@@ -5245,27 +5512,32 @@ wait $PID
       if (!target.expiresAt || target.expiresAt < today) {
         return res.status(400).json({
           ok: false,
-          error: 'الاشتراك منتهي الصلاحية بالفعل ولا يوجد اشتراك نشط للاسترداد.',
+          error: 'الاشتراك منتهي الصلاحية بالفعل ولا يوجد اشتراك نشط للإلغاء.',
         });
       }
 
       const history = Array.isArray(target.subscriptionHistory) ? target.subscriptionHistory : [];
-      const latestPaid = history.find((item) => item.type !== 'cancellation_refund');
-      const refundAmountIQD =
-        latestPaid?.amountIQD ?? target.subscriptionPriceIQD ?? CLOUD_SUBSCRIPTION_PRICE_IQD;
-      const isCashRefund = latestPaid?.paymentMethod === 'cash';
+      const latestPaid = history.find((item) => item.type !== 'cancellation_refund' && item.amountIQD > 0);
+      if (!latestPaid || latestPaid.amountIQD <= 0) {
+        return res.status(400).json({
+          ok: false,
+          error: 'لا يوجد سجل دفع مدفوع قابل للاسترداد على هذه الخطة.',
+        });
+      }
+      const refundAmountIQD = latestPaid.amountIQD;
+      const isCashRefund = latestPaid.paymentMethod === 'cash';
       const refundMethod: 'cash' | 'masterkey' = isCashRefund ? 'cash' : 'masterkey';
-      const cardLast4 = isCashRefund ? undefined : latestPaid?.cardLast4 || '0000';
+      const cardLast4 = isCashRefund ? undefined : latestPaid.cardLast4 || '0000';
       const cardBrand = isCashRefund
-        ? 'استرداد نقدي (كاش)'
-        : latestPaid?.cardBrand || 'بطاقة الماستر كي';
+        ? 'طلب استرداد نقدي (قيد المراجعة)'
+        : latestPaid.cardBrand || 'بطاقة الماستر كي';
       const refundRef = `RFD-${Date.now().toString(36).toUpperCase()}`;
       const cancelReason =
         typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 200) : '';
 
       const cancellationRecord: CloudSubscriptionRecord = {
         id: `rfd-${crypto.randomUUID().slice(0, 8)}`,
-        planName: `إلغاء ${target.subscriptionPlanName || CLOUD_SUBSCRIPTION_PLAN_NAME} واسترداد المبلغ`,
+        planName: `إلغاء ${target.subscriptionPlanName || CLOUD_SUBSCRIPTION_PLAN_NAME} وطلب استرداد`,
         amountIQD: refundAmountIQD,
         durationDays: 0,
         activatedAt: today,
@@ -5275,9 +5547,9 @@ wait $PID
         paymentRef: refundRef,
         cardLast4,
         cardBrand,
-        cardVerified: true,
+        cardVerified: false,
         refundAmountIQD,
-        refundStatus: 'refunded',
+        refundStatus: 'pending_manual',
         refundRef,
         refundMethod,
         cancelledAt: today,
@@ -5307,10 +5579,11 @@ wait $PID
 
   app.post('/api/cloud/sync/push', async (req, res) => {
     try {
-      const accountId = await getAuthenticatedAccountId(req);
-      if (!accountId) {
+      const session = await getAuthenticatedSession(req);
+      if (!session?.accountId) {
         return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول للسحابة للمزامنة.' });
       }
+      const accountId = session.accountId;
 
       const account = await getCloudAccountById(accountId);
       if (!account) {
@@ -5334,113 +5607,47 @@ wait $PID
         !Array.isArray(state.parties) ||
         !Array.isArray(state.products) ||
         !Array.isArray(state.invoices) ||
-        !Array.isArray(state.transactions) ||
-        !Array.isArray(state.returns)
+        !Array.isArray(state.transactions)
       ) {
         return res.status(400).json({ ok: false, error: 'بيانات المزامنة غير صالحة.' });
-      }
-
-      const session = await getAuthenticatedSession(req);
-      if (session?.staffMeta) {
-        const permissions = session.staffMeta.permissions;
-        const existingSnapshot = await getAccountLedgerSnapshot(accountId);
-        const existingState = existingSnapshot?.state;
-        if (
-          !permissions.canManageInventory &&
-          !permissions.canCreateInvoice &&
-          !permissions.canProcessReturn &&
-          JSON.stringify(existingState?.products ?? []) !== JSON.stringify(state.products)
-        ) {
-          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل المخزون.' });
-        }
-        if (
-          !permissions.canCreateInvoice &&
-          !permissions.canProcessReturn &&
-          JSON.stringify(existingState?.invoices ?? []) !== JSON.stringify(state.invoices)
-        ) {
-          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية إنشاء أو تعديل الفواتير.' });
-        }
-        if (!permissions.canApplyDiscount) {
-          const previousInvoices = (
-            Array.isArray(existingState?.invoices) ? existingState.invoices : []
-          ) as Array<{ id?: unknown; discountIQD?: unknown }>;
-          const existingDiscounts = JSON.stringify(
-            previousInvoices.map((invoice) => ({
-              id: invoice.id,
-              discountIQD: invoice.discountIQD ?? 0,
-            }))
-          );
-          const incomingDiscounts = JSON.stringify(
-            state.invoices.map((invoice: { id?: unknown; discountIQD?: unknown }) => ({
-              id: invoice.id,
-              discountIQD: invoice.discountIQD ?? 0,
-            }))
-          );
-          if (existingDiscounts !== incomingDiscounts) {
-            return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تطبيق الخصومات.' });
-          }
-        }
-        if (
-          !permissions.canProcessReturn &&
-          Array.isArray(state.returns) &&
-          JSON.stringify(existingState?.returns ?? []) !== JSON.stringify(state.returns)
-        ) {
-          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية معالجة مرتجع البيع.' });
-        }
-        if (
-          !permissions.canCreateInvoice &&
-          !permissions.canProcessReturn &&
-          !permissions.canManageSettings &&
-          JSON.stringify(existingState?.parties ?? []) !== JSON.stringify(state.parties)
-        ) {
-          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل بيانات العملاء والديون.' });
-        }
-        if (
-          !permissions.canCreateInvoice &&
-          !permissions.canProcessReturn &&
-          JSON.stringify(existingState?.transactions ?? []) !== JSON.stringify(state.transactions)
-        ) {
-          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل السجل المالي.' });
-        }
       }
 
       if (!isValidAccountId(accountId)) {
         return res.status(400).json({ ok: false, error: 'معرف الحساب غير صالح.' });
       }
 
-      const syncedAt = new Date().toISOString();
-      let incomingSettings =
-        state.settings && typeof state.settings === 'object'
-          ? state.settings
-          : {};
-      if (session?.staffMeta && !session.staffMeta.permissions.canManageSettings) {
+      let mergedSettings: Record<string, unknown> = {
+        ...(state.settings || {}),
+        cloudAccount: sanitizeAccount(account),
+      };
+
+      if (session.staffMeta && !session.staffMeta.permissions.canManageSettings) {
         const existingSnapshot = await getAccountLedgerSnapshot(accountId);
         const existingSettings =
-          existingSnapshot?.state?.settings &&
-          typeof existingSnapshot.state.settings === 'object'
+          existingSnapshot?.state?.settings && typeof existingSnapshot.state.settings === 'object'
             ? (existingSnapshot.state.settings as Record<string, unknown>)
             : null;
-        if (!existingSettings) {
-          return res.status(403).json({
-            ok: false,
-            error: 'لا يمكن تعديل إعدادات المالك قبل إنشاء خط أساس للمزامنة.',
-          });
+        if (existingSettings) {
+          const incomingSettings =
+            state.settings && typeof state.settings === 'object'
+              ? (state.settings as Record<string, unknown>)
+              : {};
+          mergedSettings = {
+            ...existingSettings,
+            nextInvoiceSeq: incomingSettings.nextInvoiceSeq ?? existingSettings.nextInvoiceSeq,
+            nextQuoteSeq: incomingSettings.nextQuoteSeq ?? existingSettings.nextQuoteSeq,
+            nextReturnSeq: incomingSettings.nextReturnSeq ?? existingSettings.nextReturnSeq,
+            nextVoucherSeq: incomingSettings.nextVoucherSeq ?? existingSettings.nextVoucherSeq,
+            nextReceiptSeq: incomingSettings.nextReceiptSeq ?? existingSettings.nextReceiptSeq,
+            cloudAccount: sanitizeAccount(account),
+          };
         }
-        incomingSettings = {
-          ...existingSettings,
-          nextInvoiceSeq: state.settings?.nextInvoiceSeq ?? existingSettings.nextInvoiceSeq,
-          nextQuoteSeq: state.settings?.nextQuoteSeq ?? existingSettings.nextQuoteSeq,
-          nextReturnSeq: state.settings?.nextReturnSeq ?? existingSettings.nextReturnSeq,
-          nextVoucherSeq: state.settings?.nextVoucherSeq ?? existingSettings.nextVoucherSeq,
-          nextReceiptSeq: state.settings?.nextReceiptSeq ?? existingSettings.nextReceiptSeq,
-        };
       }
+
+      const syncedAt = new Date().toISOString();
       const sanitizedState = {
         ...state,
-        settings: {
-          ...(incomingSettings as Record<string, unknown>),
-          cloudAccount: sanitizeAccount(account),
-        },
+        settings: mergedSettings,
       };
       await saveAccountLedgerSnapshot(accountId, syncedAt, sanitizedState);
       return res.json({ ok: true, syncedAt });
@@ -5456,6 +5663,7 @@ wait $PID
       if (!accountId) {
         return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول للسحابة للاستعادة.' });
       }
+
       const account = await getCloudAccountById(accountId);
       if (account && (account.subscriptionStatus === 'cancelled' || (account.expiresAt && account.expiresAt < todayIso()))) {
         return res.status(402).json({
@@ -5561,15 +5769,24 @@ wait $PID
     res.json({ ok: true });
   });
 
-  app.delete('/api/cloud/account', requireOwnerAccount, async (req, res) => {
+  app.delete('/api/cloud/account', async (req, res) => {
     try {
-      const accountId = await getAuthenticatedAccountId(req);
+      const session = await getAuthenticatedSession(req);
+      if (!session?.accountId) {
+        return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول للسحابة أولاً لحذف الحساب.' });
+      }
+      if (session.staffMeta) {
+        return res.status(403).json({ ok: false, error: 'حذف الحساب مخصص لصاحب الحساب الرئيسي فقط.' });
+      }
+      const accountId = session.accountId;
       await revokeSession(req);
       clearSessionCookie(req, res);
 
-      if (accountId) {
-        await deleteCloudAccountById(accountId);
-      }
+      logSecurityEvent('cloud_account_deleted', {
+        ip: req.ip || req.socket.remoteAddress || 'unknown',
+        accountId,
+      });
+      await deleteCloudAccountById(accountId);
       return res.json({ ok: true });
     } catch (error) {
       console.error('Delete cloud account error:', error);

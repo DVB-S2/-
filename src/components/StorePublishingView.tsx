@@ -21,6 +21,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { DIRECT_INSTALL_URL, PWAInstallButton } from './PWAInstallButton';
+import { getCloudAuthHeaders } from '../utils/workspaceIdentity';
 
 interface PublishingConfig {
   packageId: string;
@@ -273,10 +274,9 @@ export function StorePublishingView({
       const res = await fetch(`/api/publishing/apk/${appKind}`, {
         method: 'POST',
         credentials: 'include',
-        headers: {
+        headers: getCloudAuthHeaders({
           'Content-Type': 'application/vnd.android.package-archive',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
+        }),
         body: buf,
       });
       const data = (await res.json()) as {
@@ -309,7 +309,7 @@ export function StorePublishingView({
       const res = await fetch(`/api/publishing/apk/${appKind}`, {
         method: 'DELETE',
         credentials: 'include',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        headers: getCloudAuthHeaders(),
       });
       const data = (await res.json()) as {
         ok?: boolean;
@@ -342,7 +342,8 @@ export function StorePublishingView({
 
       const res = await fetch('/api/publishing/config', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: getCloudAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           ...config,
           sha256Fingerprints: fingerprints,

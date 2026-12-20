@@ -20,6 +20,7 @@ import { COMPANY_EMBLEM_URL } from '../data/seedData';
 import type { DriverAccountProfile } from '../types/ledger';
 import { formatDateAr, formatNumber } from '../utils/formatters';
 import { DocumentQrCode } from './DocumentQrCode';
+import { getCloudAuthHeaders } from '../utils/workspaceIdentity';
 
 export async function compressPortraitPhoto(file: File): Promise<string | null> {
   return new Promise((resolve) => {
@@ -163,10 +164,9 @@ export function DriverWorkIdModal({
       const res = await fetch(`/api/owner/drivers/${encodeURIComponent(driver.id)}/issue-work-id`, {
         method: 'POST',
         credentials: 'include',
-        headers: {
+        headers: getCloudAuthHeaders({
           'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
+        }),
         body: JSON.stringify({
           workspaceKey: ownerKey,
           birthDate: birthDate.trim(),

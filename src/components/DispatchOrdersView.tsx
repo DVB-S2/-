@@ -52,6 +52,7 @@ import {
   isWorkIdValidNow,
 } from './DriverWorkIdModal';
 import { PrintDocumentModal } from './PrintDocumentModal';
+import { getCloudAuthHeaders } from '../utils/workspaceIdentity';
 
 interface DispatchOrdersViewProps {
   state: LedgerState;
@@ -196,7 +197,7 @@ export function DispatchOrdersView({
     try {
       const res = await fetch(
         `/api/owner/drivers?workspaceKey=${encodeURIComponent(ownerKey)}`,
-        { credentials: 'include', cache: 'no-store' }
+        { credentials: 'include', headers: getCloudAuthHeaders(), cache: 'no-store' }
       );
       const data = (await res.json()) as {
         ok?: boolean;
@@ -274,10 +275,9 @@ export function DispatchOrdersView({
       const res = await fetch(endpoint, {
         method,
         credentials: 'include',
-        headers: {
+        headers: getCloudAuthHeaders({
           'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
+        }),
         body: JSON.stringify({
           workspaceKey: ownerKey,
           fullName: drvFullName,
@@ -335,10 +335,9 @@ export function DispatchOrdersView({
       const res = await fetch(`/api/owner/drivers/${encodeURIComponent(drv.id)}`, {
         method: 'PUT',
         credentials: 'include',
-        headers: {
+        headers: getCloudAuthHeaders({
           'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
+        }),
         body: JSON.stringify({
           workspaceKey: ownerKey,
           isApprovedByOwner: approve,
@@ -373,10 +372,9 @@ export function DispatchOrdersView({
         {
           method: 'DELETE',
           credentials: 'include',
-          headers: {
+          headers: getCloudAuthHeaders({
             'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-          },
+          }),
           body: JSON.stringify({ workspaceKey: ownerKey }),
         }
       );
@@ -501,10 +499,9 @@ export function DispatchOrdersView({
       const res = await fetch('/api/driver/tasks', {
         method: 'POST',
         credentials: 'include',
-        headers: {
+        headers: getCloudAuthHeaders({
           'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
+        }),
         body: JSON.stringify({
           workspaceKey: ownerKey,
           invoiceId: inv.id,

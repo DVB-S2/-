@@ -57,7 +57,7 @@ export function isMetaCloudConfigured(): boolean {
  */
 export function verifyWebhookSignature(rawBody: Buffer, signatureHeader?: string): boolean {
   const { appSecret } = getWhatsAppConfig();
-  if (!appSecret) return true;
+  if (!appSecret) return false;
   if (!signatureHeader || !signatureHeader.startsWith('sha256=')) {
     return false;
   }

@@ -307,7 +307,7 @@ export interface CloudSubscriptionRecord {
   cardVerified?: boolean;
   recordedAsExpense?: boolean;
   refundAmountIQD?: number;
-  refundStatus?: 'refunded' | 'none';
+  refundStatus?: 'refunded' | 'pending_manual' | 'none';
   refundRef?: string;
   refundMethod?: 'masterkey' | 'cash';
   cancelledAt?: string;

@@ -31,7 +31,11 @@ import type {
   PublicDriverTask,
 } from './types/ledger';
 import { todayIsoDate } from './utils/formatters';
-import { getOrCreateOwnerWorkspaceKey, playDeliveryAlertTone } from './utils/workspaceIdentity';
+import {
+  getCloudAuthHeaders,
+  getOrCreateOwnerWorkspaceKey,
+  playDeliveryAlertTone,
+} from './utils/workspaceIdentity';
 
 type ActiveTab =
   | 'home'
@@ -189,14 +193,23 @@ function AppContent() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    if (!cloudSessionActive || !state.settings.cloudAccount?.id) {
+      setDeliveryNotifications([]);
+      return;
+    }
     let active = true;
 
     const loadInitialNotifications = async () => {
       try {
         const res = await fetch(
           `/api/driver/notifications?workspaceKey=${encodeURIComponent(effectiveOwnerKey)}`,
-          { cache: 'no-store' }
+          {
+            credentials: 'include',
+            headers: getCloudAuthHeaders(),
+            cache: 'no-store',
+          }
         );
+        if (!res.ok) return;
         const data = (await res.json()) as {
           ok?: boolean;
           notifications?: DeliveryNotificationItem[];
@@ -212,7 +225,8 @@ function AppContent() {
     void loadInitialNotifications();
 
     const sse = new EventSource(
-      `/api/driver/stream?workspaceKey=${encodeURIComponent(effectiveOwnerKey)}`
+      `/api/driver/stream?workspaceKey=${encodeURIComponent(effectiveOwnerKey)}`,
+      { withCredentials: true }
     );
 
     const handleDeliveryUpdate = (evt: MessageEvent) => {
@@ -263,7 +277,7 @@ function AppContent() {
       sse.removeEventListener('delivery_update', handleDeliveryUpdate);
       sse.close();
     };
-  }, [effectiveOwnerKey, updateInvoiceDispatch]);
+  }, [cloudSessionActive, state.settings.cloudAccount?.id, effectiveOwnerKey, updateInvoiceDispatch]);
 
   const handleMarkNotificationsRead = async (notificationId?: string) => {
     setDeliveryNotifications((prev) =>
@@ -274,14 +288,14 @@ function AppContent() {
     if (liveArrivalBanner && (!notificationId || liveArrivalBanner.id === notificationId)) {
       setLiveArrivalBanner(null);
     }
+    if (!cloudSessionActive || !state.settings.cloudAccount?.id) return;
     try {
       await fetch('/api/driver/notifications/read', {
         method: 'POST',
         credentials: 'include',
-        headers: {
+        headers: getCloudAuthHeaders({
           'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
+        }),
         body: JSON.stringify({
           workspaceKey: effectiveOwnerKey,
           ...(notificationId ? { notificationId } : {}),

@@ -19,6 +19,26 @@ export function getOrCreateOwnerWorkspaceKey(): string {
   }
 }
 
+const CLOUD_TOKEN_KEY = 'alfuraidawi_cloud_session_token_v1';
+
+export function getCloudAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+    ...extra,
+  };
+  if (typeof window !== 'undefined') {
+    try {
+      const token = window.localStorage.getItem(CLOUD_TOKEN_KEY)?.trim();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return headers;
+}
+
 export function playDeliveryAlertTone(): void {
   if (typeof window === 'undefined') return;
   try {
