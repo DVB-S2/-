@@ -765,7 +765,7 @@ export function DispatchOrdersView({
                     type="text"
                     value={drvPassword}
                     onChange={(e) => setDrvPassword(e.target.value)}
-                    placeholder="4 أحرف/أرقام أو فارغ ليختارها الناقل"
+                    placeholder="8 أحرف/أرقام أو فارغ ليختارها الناقل"
                     className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F6F4FA] dark:bg-[#050408] border border-[#DDD6EB] dark:border-[#2D2148] focus:border-[#D4AF37] text-xs sm:text-sm outline-none"
                   />
                 </label>

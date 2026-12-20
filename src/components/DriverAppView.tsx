@@ -801,10 +801,10 @@ export function DriverAppView({
                       <input
                         type="password"
                         required
-                        minLength={4}
+                        minLength={8}
                         value={regPassword}
                         onChange={(e) => setRegPassword(e.target.value)}
-                        placeholder="4 أحرف/أرقام فأكثر"
+                        placeholder="8 أحرف/أرقام فأكثر"
                         className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#050408] border border-[#2D2148] focus:border-[#D4AF37] text-xs sm:text-sm text-white outline-none"
                       />
                     </label>
