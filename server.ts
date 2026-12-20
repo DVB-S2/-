@@ -981,6 +981,49 @@ async function getAuthenticatedAccountId(req: express.Request): Promise<string |
   return session ? session.accountId : null;
 }
 
+function createRateLimiter(options: { windowMs: number; max: number }) {
+  const attempts = new Map<string, { count: number; expiresAt: number }>();
+  const prune = () => {
+    const now = Date.now();
+    for (const [key, value] of attempts) {
+      if (value.expiresAt <= now) attempts.delete(key);
+    }
+  };
+  setInterval(prune, options.windowMs).unref();
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    prune();
+    const ip = req.ip || 'unknown';
+    const key = `${ip}:${req.baseUrl}:${req.path}`;
+    const now = Date.now();
+    const current = attempts.get(key);
+    if (!current || current.expiresAt <= now) {
+      attempts.set(key, { count: 1, expiresAt: now + options.windowMs });
+      return next();
+    }
+    if (current.count >= options.max) {
+      res.setHeader('Retry-After', String(Math.ceil((current.expiresAt - now) / 1000)));
+      return res.status(429).json({ ok: false, error: 'تم تجاوز عدد المحاولات المسموح بها. حاول لاحقاً.' });
+    }
+    current.count += 1;
+    return next();
+  };
+}
+
+async function requireOwnerAccount(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const session = await getAuthenticatedSession(req);
+  if (!session) {
+    return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول بحساب المالك.' });
+  }
+  if (session.staffMeta) {
+    return res.status(403).json({ ok: false, error: 'هذه العملية متاحة لحساب المالك فقط.' });
+  }
+  return next();
+}
+
 async function revokeSession(req: express.Request) {
   const token = extractSessionToken(req);
   if (!token) return;
@@ -1136,6 +1179,23 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   const httpServer = http.createServer(app);
+  const authRateLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 12 });
+  const otpRateLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 8 });
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(), payment=()');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' https: wss:; font-src 'self' data:"
+    );
+    if (isHttpsRequest(_req)) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
   app.use(
     express.json({
       limit: '10mb',
@@ -1150,6 +1210,7 @@ async function startServer() {
   app.use('/api/owner', verifyCloudCsrfOrigin);
   app.use('/api/driver', verifyCloudCsrfOrigin);
   app.use('/api/publishing/apk', verifyCloudCsrfOrigin);
+  app.use('/api/owner', requireOwnerAccount);
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'alfuraidawi-steel-ledger' });
@@ -1240,7 +1301,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/publishing/config', async (req, res) => {
+  app.put('/api/publishing/config', requireOwnerAccount, async (req, res) => {
     try {
       const current = await readPublishingConfig();
       const body = req.body || {};
@@ -1701,6 +1762,7 @@ ${capacitorJson.split('\n').map((l) => `          ${l}`).join('\n')}
 
   app.post(
     '/api/publishing/apk/:app',
+    requireOwnerAccount,
     express.raw({ type: '*/*', limit: '65mb' }),
     async (req, res) => {
       try {
@@ -1732,7 +1794,7 @@ ${capacitorJson.split('\n').map((l) => `          ${l}`).join('\n')}
     }
   );
 
-  app.delete('/api/publishing/apk/:app', async (req, res) => {
+  app.delete('/api/publishing/apk/:app', requireOwnerAccount, async (req, res) => {
     try {
       const appParam = req.params.app;
       if (appParam !== 'sales' && appParam !== 'driver') {
@@ -2634,10 +2696,10 @@ wait $PID
       }
 
       const rawPassword = typeof body.password === 'string' ? body.password.trim() : '';
-      if (rawPassword && rawPassword.length < 4) {
+      if (rawPassword && rawPassword.length < 8) {
         return res.status(400).json({
           ok: false,
-          error: 'كلمة مرور الناقل يجب أن تتكون من 4 أحرف/أرقام على الأقل (أو اتركها فارغة ليحددها الناقل).',
+          error: 'كلمة مرور الناقل يجب أن تتكون من 8 أحرف/أرقام على الأقل (أو اتركها فارغة ليحددها الناقل).',
         });
       }
 
@@ -2727,10 +2789,10 @@ wait $PID
       let passwordHash = existing.passwordHash;
       if (typeof body.password === 'string' && body.password.trim()) {
         const cleanPass = body.password.trim();
-        if (cleanPass.length < 4) {
+        if (cleanPass.length < 8) {
           return res.status(400).json({
             ok: false,
-            error: 'كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل.',
+            error: 'كلمة المرور يجب أن تكون 8 أحرف أو أرقام على الأقل.',
           });
         }
         passwordHash = hashPassword(cleanPass);
@@ -2953,7 +3015,7 @@ wait $PID
     }
   });
 
-  app.post('/api/driver/auth/register', async (req, res) => {
+  app.post('/api/driver/auth/register', authRateLimiter, async (req, res) => {
     try {
       const body = req.body || {};
       const fullName = typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 120) : '';
@@ -2968,10 +3030,10 @@ wait $PID
       if (!isValidPhone(normalizedPhone)) {
         return res.status(400).json({ ok: false, error: 'يرجى إدخال رقم هاتف عراقي/صحيح.' });
       }
-      if (password.length < 4) {
+      if (password.length < 8) {
         return res.status(400).json({
           ok: false,
-          error: 'كلمة المرور يجب أن تتكون من 4 أحرف أو أرقام على الأقل.',
+          error: 'كلمة المرور يجب أن تتكون من 8 أحرف أو أرقام على الأقل.',
         });
       }
 
@@ -3003,80 +3065,11 @@ wait $PID
       const nowIso = new Date().toISOString();
 
       if (existing) {
-        if (existing.passwordHash) {
-          return res.status(409).json({
-            ok: false,
-            error: 'هذا الحساب مفعّل بكلمة مرور بالفعل. انتقل إلى «تسجيل الدخول» أو تواصل مع التاجر.',
-          });
-        }
-
-        // Owner pre-registered this carrier without a password: let driver claim/set password and merge info
-        const updated = await upsertDriverAccountRecord({
-          id: existing.id,
-          ownerKey: existing.ownerKey,
-          accountId: existing.accountId,
-          fullName: existing.fullName || fullName,
-          phone: existing.phone,
-          phoneDisplay: existing.phoneDisplay || rawPhone || normalizedPhone,
-          passwordHash: hashPassword(password),
-          vehicleType:
-            existing.vehicleType ||
-            (typeof body.vehicleType === 'string' && body.vehicleType.trim()
-              ? body.vehicleType.trim().slice(0, 60)
-              : 'ستوتة'),
-          stutaNumber:
-            existing.stutaNumber ||
-            (typeof body.stutaNumber === 'string' ? body.stutaNumber.trim().slice(0, 60) : ''),
-          nationalId:
-            existing.nationalId ||
-            (typeof body.nationalId === 'string' ? body.nationalId.trim().slice(0, 60) : ''),
-          residenceCardNumber:
-            existing.residenceCardNumber ||
-            (typeof body.residenceCardNumber === 'string'
-              ? body.residenceCardNumber.trim().slice(0, 60)
-              : ''),
-          licenseNumber:
-            existing.licenseNumber ||
-            (typeof body.licenseNumber === 'string' ? body.licenseNumber.trim().slice(0, 60) : ''),
-          address:
-            existing.address ||
-            (typeof body.address === 'string' ? body.address.trim().slice(0, 180) : ''),
-          emergencyPhone:
-            existing.emergencyPhone ||
-            (typeof body.emergencyPhone === 'string' ? body.emergencyPhone.trim().slice(0, 40) : ''),
-          notes:
-            existing.notes ||
-            (typeof body.notes === 'string' ? body.notes.trim().slice(0, 300) : ''),
-          birthDate:
-            existing.birthDate ||
-            (typeof body.birthDate === 'string' ? body.birthDate.trim().slice(0, 40) : ''),
-          workLocation:
-            existing.workLocation ||
-            (typeof body.workLocation === 'string' ? body.workLocation.trim().slice(0, 140) : ''),
-          photoDataUrl:
-            existing.photoDataUrl || sanitizeDriverPhotoDataUrl(body.photoDataUrl),
-          workIdNumber: existing.workIdNumber,
-          workIdIssuedAt: existing.workIdIssuedAt,
-          workIdExpiresAt: existing.workIdExpiresAt,
-          workIdFeeIQD: existing.workIdFeeIQD,
-          workIdCompanyTitle: existing.workIdCompanyTitle,
-          ownerVerifiedInfo: existing.ownerVerifiedInfo,
-          isApprovedByOwner: existing.isApprovedByOwner,
-          status: existing.status,
-          registeredBy: existing.registeredBy,
-          approvedAt: existing.approvedAt,
-          lastLoginAt: nowIso,
-          createdAt: existing.createdAt,
-        });
-
-        const sessionToken = await createDriverSession(updated.id);
-        setDriverSessionCookie(req, res, sessionToken);
-        const authorized = Boolean(updated.isApprovedByOwner && updated.status === 'active');
-        return res.json({
-          ok: true,
-          authenticated: true,
-          authorized,
-          driver: sanitizeDriverAccountPublic(updated),
+        return res.status(existing.passwordHash ? 409 : 403).json({
+          ok: false,
+          error: existing.passwordHash
+            ? 'هذا الحساب مفعّل بكلمة مرور بالفعل. انتقل إلى «تسجيل الدخول».'
+            : 'لم يتم تفعيل دخول هذا الحساب بعد. اطلب من التاجر تعيين كلمة مرورك أو إصدار رمز تحقق خاص.',
         });
       }
 
@@ -3143,7 +3136,7 @@ wait $PID
     }
   });
 
-  app.post('/api/driver/auth/login', async (req, res) => {
+  app.post('/api/driver/auth/login', authRateLimiter, async (req, res) => {
     try {
       const body = req.body || {};
       const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
@@ -3681,7 +3674,6 @@ wait $PID
       if (!accountId) {
         return res.json({ initialized: false, isolated: true, state: null });
       }
-
       const account = await getCloudAccountById(accountId);
       if (!account) {
         return res.status(401).json({ initialized: false, isolated: true, state: null });
@@ -3770,6 +3762,7 @@ wait $PID
         !Array.isArray(body.products) ||
         !Array.isArray(body.invoices) ||
         !Array.isArray(body.transactions) ||
+        !Array.isArray(body.returns) ||
         !body.settings
       ) {
         return res.status(400).json({ error: 'بيانات السجل غير صالحة' });
@@ -3777,6 +3770,69 @@ wait $PID
 
       if (!isValidAccountId(accountId)) {
         return res.status(400).json({ error: 'معرف الحساب غير صالح' });
+      }
+
+      if (session?.staffMeta) {
+        const permissions = session.staffMeta.permissions;
+        const existingSnapshot = await getAccountLedgerSnapshot(accountId);
+        const existingState = existingSnapshot?.state;
+        if (
+          !permissions.canManageInventory &&
+          !permissions.canCreateInvoice &&
+          !permissions.canProcessReturn &&
+          JSON.stringify(existingState?.products ?? []) !== JSON.stringify(body.products)
+        ) {
+          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل المخزون.' });
+        }
+        if (
+          !permissions.canCreateInvoice &&
+          !permissions.canProcessReturn &&
+          JSON.stringify(existingState?.invoices ?? []) !== JSON.stringify(body.invoices)
+        ) {
+          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية إنشاء أو تعديل الفواتير.' });
+        }
+        if (!permissions.canApplyDiscount) {
+          const previousInvoices = (
+            Array.isArray(existingState?.invoices) ? existingState.invoices : []
+          ) as Array<{ id?: unknown; discountIQD?: unknown }>;
+          const existingDiscounts = JSON.stringify(
+            previousInvoices.map((invoice) => ({
+              id: invoice.id,
+              discountIQD: invoice.discountIQD ?? 0,
+            }))
+          );
+          const incomingDiscounts = JSON.stringify(
+            body.invoices.map((invoice: { id?: unknown; discountIQD?: unknown }) => ({
+              id: invoice.id,
+              discountIQD: invoice.discountIQD ?? 0,
+            }))
+          );
+          if (existingDiscounts !== incomingDiscounts) {
+            return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تطبيق الخصومات.' });
+          }
+        }
+        if (
+          !permissions.canProcessReturn &&
+          Array.isArray(body.returns) &&
+          JSON.stringify(existingState?.returns ?? []) !== JSON.stringify(body.returns)
+        ) {
+          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية معالجة مرتجع البيع.' });
+        }
+        if (
+          !permissions.canCreateInvoice &&
+          !permissions.canProcessReturn &&
+          !permissions.canManageSettings &&
+          JSON.stringify(existingState?.parties ?? []) !== JSON.stringify(body.parties)
+        ) {
+          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل بيانات العملاء والديون.' });
+        }
+        if (
+          !permissions.canCreateInvoice &&
+          !permissions.canProcessReturn &&
+          JSON.stringify(existingState?.transactions ?? []) !== JSON.stringify(body.transactions)
+        ) {
+          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل السجل المالي.' });
+        }
       }
 
       let mergedSettings = {
@@ -3790,6 +3846,12 @@ wait $PID
           existingSnapshot?.state?.settings && typeof existingSnapshot.state.settings === 'object'
             ? (existingSnapshot.state.settings as Record<string, unknown>)
             : null;
+        if (!existingSettings) {
+          return res.status(403).json({
+            ok: false,
+            error: 'لا يمكن تعديل إعدادات المالك قبل إنشاء خط أساس للمزامنة.',
+          });
+        }
         if (existingSettings) {
           mergedSettings = {
             ...existingSettings,
@@ -3864,7 +3926,7 @@ wait $PID
   app.get('/api/whatsapp/webhook', handleWebhookVerify);
   app.post('/api/whatsapp/webhook', handleWebhookReceive);
 
-  app.post('/api/cloud/email-otp/send', async (req, res) => {
+  app.post('/api/cloud/email-otp/send', otpRateLimiter, async (req, res) => {
     try {
       const normalizedEmail = normalizeEmail(req.body?.email);
       const purpose: PendingOtpRecord['purpose'] =
@@ -3957,7 +4019,7 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/email-otp/verify', async (req, res) => {
+  app.post('/api/cloud/email-otp/verify', otpRateLimiter, async (req, res) => {
     try {
       const normalizedEmail = normalizeEmail(req.body?.email);
       const otpCode =
@@ -4045,7 +4107,7 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/cash-code/setup', async (req, res) => {
+  app.post('/api/cloud/cash-code/setup', requireOwnerAccount, async (req, res) => {
     try {
       const currentStatus = await getCashCodeStatus();
       if (currentStatus.configured) {
@@ -4138,7 +4200,7 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/register', async (req, res) => {
+  app.post('/api/cloud/register', authRateLimiter, async (req, res) => {
     try {
       const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
       const rawPhone =
@@ -4176,10 +4238,10 @@ wait $PID
         });
       }
 
-      if (authMode === 'password' && password.length < 6) {
+      if (authMode === 'password' && password.length < 12) {
         return res.status(400).json({
           ok: false,
-          error: 'لحماية حسابك، يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.',
+          error: 'لحماية حسابك، يجب أن تتكون كلمة المرور من 12 حرفاً على الأقل.',
         });
       }
 
@@ -4361,7 +4423,7 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/login', async (req, res) => {
+  app.post('/api/cloud/login', authRateLimiter, async (req, res) => {
     try {
       const mode = req.body?.mode === 'email_otp' ? 'email_otp' : 'password';
 
@@ -4630,7 +4692,7 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/verify-email', async (req, res) => {
+  app.post('/api/cloud/verify-email', requireOwnerAccount, async (req, res) => {
     try {
       const accountId = await getAuthenticatedAccountId(req);
       if (!accountId) {
@@ -4829,6 +4891,15 @@ wait $PID
         typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken.trim() : '';
       const mode: 'login_or_register' | 'link' =
         req.body?.mode === 'link' ? 'link' : 'login_or_register';
+      if (mode === 'link') {
+        const session = await getAuthenticatedSession(req);
+        if (!session) {
+          return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول بحساب المالك.' });
+        }
+        if (session.staffMeta) {
+          return res.status(403).json({ ok: false, error: 'ربط هوية Google متاح لحساب المالك فقط.' });
+        }
+      }
 
       if (!accessToken && !idToken && !firebaseIdToken) {
         return res.status(400).json({
@@ -5002,7 +5073,7 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/google/unlink', async (req, res) => {
+  app.post('/api/cloud/google/unlink', requireOwnerAccount, async (req, res) => {
     try {
       const accountId = await getAuthenticatedAccountId(req);
       if (!accountId) {
@@ -5041,7 +5112,7 @@ wait $PID
     });
   });
 
-  app.post('/api/cloud/subscription/renew', async (req, res) => {
+  app.post('/api/cloud/subscription/renew', requireOwnerAccount, async (req, res) => {
     try {
       const accountId = await getAuthenticatedAccountId(req);
       if (!accountId) {
@@ -5148,7 +5219,7 @@ wait $PID
     }
   });
 
-  app.post('/api/cloud/subscription/cancel', async (req, res) => {
+  app.post('/api/cloud/subscription/cancel', requireOwnerAccount, async (req, res) => {
     try {
       const accountId = await getAuthenticatedAccountId(req);
       if (!accountId) {
@@ -5263,9 +5334,74 @@ wait $PID
         !Array.isArray(state.parties) ||
         !Array.isArray(state.products) ||
         !Array.isArray(state.invoices) ||
-        !Array.isArray(state.transactions)
+        !Array.isArray(state.transactions) ||
+        !Array.isArray(state.returns)
       ) {
         return res.status(400).json({ ok: false, error: 'بيانات المزامنة غير صالحة.' });
+      }
+
+      const session = await getAuthenticatedSession(req);
+      if (session?.staffMeta) {
+        const permissions = session.staffMeta.permissions;
+        const existingSnapshot = await getAccountLedgerSnapshot(accountId);
+        const existingState = existingSnapshot?.state;
+        if (
+          !permissions.canManageInventory &&
+          !permissions.canCreateInvoice &&
+          !permissions.canProcessReturn &&
+          JSON.stringify(existingState?.products ?? []) !== JSON.stringify(state.products)
+        ) {
+          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل المخزون.' });
+        }
+        if (
+          !permissions.canCreateInvoice &&
+          !permissions.canProcessReturn &&
+          JSON.stringify(existingState?.invoices ?? []) !== JSON.stringify(state.invoices)
+        ) {
+          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية إنشاء أو تعديل الفواتير.' });
+        }
+        if (!permissions.canApplyDiscount) {
+          const previousInvoices = (
+            Array.isArray(existingState?.invoices) ? existingState.invoices : []
+          ) as Array<{ id?: unknown; discountIQD?: unknown }>;
+          const existingDiscounts = JSON.stringify(
+            previousInvoices.map((invoice) => ({
+              id: invoice.id,
+              discountIQD: invoice.discountIQD ?? 0,
+            }))
+          );
+          const incomingDiscounts = JSON.stringify(
+            state.invoices.map((invoice: { id?: unknown; discountIQD?: unknown }) => ({
+              id: invoice.id,
+              discountIQD: invoice.discountIQD ?? 0,
+            }))
+          );
+          if (existingDiscounts !== incomingDiscounts) {
+            return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تطبيق الخصومات.' });
+          }
+        }
+        if (
+          !permissions.canProcessReturn &&
+          Array.isArray(state.returns) &&
+          JSON.stringify(existingState?.returns ?? []) !== JSON.stringify(state.returns)
+        ) {
+          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية معالجة مرتجع البيع.' });
+        }
+        if (
+          !permissions.canCreateInvoice &&
+          !permissions.canProcessReturn &&
+          !permissions.canManageSettings &&
+          JSON.stringify(existingState?.parties ?? []) !== JSON.stringify(state.parties)
+        ) {
+          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل بيانات العملاء والديون.' });
+        }
+        if (
+          !permissions.canCreateInvoice &&
+          !permissions.canProcessReturn &&
+          JSON.stringify(existingState?.transactions ?? []) !== JSON.stringify(state.transactions)
+        ) {
+          return res.status(403).json({ ok: false, error: 'لا تملك صلاحية تعديل السجل المالي.' });
+        }
       }
 
       if (!isValidAccountId(accountId)) {
@@ -5273,10 +5409,36 @@ wait $PID
       }
 
       const syncedAt = new Date().toISOString();
+      let incomingSettings =
+        state.settings && typeof state.settings === 'object'
+          ? state.settings
+          : {};
+      if (session?.staffMeta && !session.staffMeta.permissions.canManageSettings) {
+        const existingSnapshot = await getAccountLedgerSnapshot(accountId);
+        const existingSettings =
+          existingSnapshot?.state?.settings &&
+          typeof existingSnapshot.state.settings === 'object'
+            ? (existingSnapshot.state.settings as Record<string, unknown>)
+            : null;
+        if (!existingSettings) {
+          return res.status(403).json({
+            ok: false,
+            error: 'لا يمكن تعديل إعدادات المالك قبل إنشاء خط أساس للمزامنة.',
+          });
+        }
+        incomingSettings = {
+          ...existingSettings,
+          nextInvoiceSeq: state.settings?.nextInvoiceSeq ?? existingSettings.nextInvoiceSeq,
+          nextQuoteSeq: state.settings?.nextQuoteSeq ?? existingSettings.nextQuoteSeq,
+          nextReturnSeq: state.settings?.nextReturnSeq ?? existingSettings.nextReturnSeq,
+          nextVoucherSeq: state.settings?.nextVoucherSeq ?? existingSettings.nextVoucherSeq,
+          nextReceiptSeq: state.settings?.nextReceiptSeq ?? existingSettings.nextReceiptSeq,
+        };
+      }
       const sanitizedState = {
         ...state,
         settings: {
-          ...(state.settings || {}),
+          ...(incomingSettings as Record<string, unknown>),
           cloudAccount: sanitizeAccount(account),
         },
       };
@@ -5294,7 +5456,6 @@ wait $PID
       if (!accountId) {
         return res.status(401).json({ ok: false, error: 'يرجى تسجيل الدخول للسحابة للاستعادة.' });
       }
-
       const account = await getCloudAccountById(accountId);
       if (account && (account.subscriptionStatus === 'cancelled' || (account.expiresAt && account.expiresAt < todayIso()))) {
         return res.status(402).json({
@@ -5400,7 +5561,7 @@ wait $PID
     res.json({ ok: true });
   });
 
-  app.delete('/api/cloud/account', async (req, res) => {
+  app.delete('/api/cloud/account', requireOwnerAccount, async (req, res) => {
     try {
       const accountId = await getAuthenticatedAccountId(req);
       await revokeSession(req);

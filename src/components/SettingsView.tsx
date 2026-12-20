@@ -1131,8 +1131,8 @@ export function SettingsView({
       return;
     }
     if (regAuthMode === 'password') {
-      if (regPassword.length < 6) {
-        setCloudAuthError('لحماية الحساب، يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.');
+      if (regPassword.length < 12) {
+        setCloudAuthError('لحماية الحساب، يجب أن تتكون كلمة المرور من 12 حرفاً على الأقل.');
         return;
       }
       if (regPassword !== regConfirmPassword) {
@@ -3065,14 +3065,14 @@ export function SettingsView({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div className="relative">
                         <label className="absolute -top-2.5 right-3.5 bg-white dark:bg-slate-900 px-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
-                          كلمة المرور (6 أحرف+) *
+                          كلمة المرور (12 حرفاً+) *
                         </label>
                         <div className="flex items-center gap-2 px-3.5 py-3 rounded-2xl border border-slate-300 dark:border-slate-700 focus-within:border-[#D4AF37]">
                           <Lock className="w-4 h-4 text-slate-500 shrink-0" />
                           <input
                             type={showRegPassword ? 'text' : 'password'}
                             required
-                            minLength={6}
+                            minLength={12}
                             value={regPassword}
                             onChange={(e) => setRegPassword(e.target.value)}
                             placeholder="••••••"
@@ -3106,7 +3106,7 @@ export function SettingsView({
                           <input
                             type={showRegPassword ? 'text' : 'password'}
                             required
-                            minLength={6}
+                            minLength={12}
                             value={regConfirmPassword}
                             onChange={(e) => setRegConfirmPassword(e.target.value)}
                             placeholder="أعد كتابة كلمة المرور"
